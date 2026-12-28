@@ -1,0 +1,893 @@
+"""Backend FastAPI Vercel Serverless & Lokal untuk Sistem Analisis Berita XAUUSD (Gold)."""
+
+from __future__ import annotations
+
+import hmac
+import sys
+from decimal import Decimal
+from pathlib import Path
+from typing import Any, Optional
+
+ROOT_DIR: Path = Path(__file__).resolve().parent.parent
+if str(ROOT_DIR) not in sys.path:
+    sys.path.insert(0, str(ROOT_DIR))
+
+from fastapi import FastAPI, Header, HTTPException, Query, Response
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, Field
+
+from config import (
+    BUNDLE_SHORT_LABELS,
+    DEFENSIVE_REGIMES,
+    INDICATORS,
+    NON_USD_RADAR_CURRENCIES,
+    PRE_EXECUTION_CHECKLIST,
+    REGIME_RULES,
+    RELEASE_BUNDLES,
+    load_settings,
+    resolve_bundle,
+    validate_macro_multiplier,
+)
+from data_fetcher import fetch_enriched_schedule, fetch_non_usd_radar
+from logger import (
+    JOURNAL_COLUMNS,
+    JournalLogger,
+    build_journal_row,
+    export_journal_rows_to_csv_bytes,
+)
+from models import (
+    AppSettings,
+    CrossBundleEvaluation,
+    CrossBundleStatus,
+    EventCategory,
+    IndicatorReading,
+    MarketRegime,
+    ReleaseBundleSpec,
+    RunMode,
+    ScoringResult,
+    SignalBias,
+)
+from notifier import (
+    TelegramNotifier,
+    build_cross_bundle_telegram_html,
+    build_telegram_html,
+)
+from scoring_engine import (
+    ScoringValidationError,
+    evaluate_release,
+    evaluate_simultaneous_bundles,
+)
+from utils import (
+    check_plausibility,
+    format_et,
+    format_indicator_value,
+    format_signed_decimal,
+    format_wib,
+    now_utc,
+    parse_economic_value,
+    quantize_decimal,
+    sanitize_secrets,
+    serialize_decimal,
+    to_et,
+)
+
+APP_VERSION: str = "2.0.0"
+
+ORDERED_BUNDLE_KEYS: tuple[str, ...] = (
+    "CPI_BUNDLE",
+    "PPI_BUNDLE",
+    "PCE_BUNDLE",
+    "RETAIL_SALES_BUNDLE",
+    "NFP_BUNDLE",
+    "GDP_QOQ_RELEASE",
+    "ISM_MFG_PMI_RELEASE",
+    "ISM_SERVICES_PMI_RELEASE",
+    "INITIAL_JOBLESS_CLAIMS_RELEASE",
+)
+
+app = FastAPI(
+    title="Sistem Analisis Berita Ekonomi XAUUSD (Gold)",
+    version=APP_VERSION,
+    description=(
+        "Mesin skor kuantitatif Decimal presisi untuk analisis rilis berita ekonomi AS "
+        "terhadap XAUUSD (Gold), jadwal terfilter FOMC/Fed, dan Radar Berita Non-USD."
+    ),
+)
+
+
+# ==============================================================================
+# Skema Pydantic Request (Input string murni -> diparse ke Decimal presisi)
+# ==============================================================================
+class ReadingInput(BaseModel):
+    """Input angka satu indikator dalam format bebas (US/Indonesia/suffix K/M/%)."""
+
+    actual: Optional[str | int | float] = None
+    forecast: Optional[str | int | float] = None
+    old_previous: Optional[str | int | float] = None
+    revised_previous: Optional[str | int | float] = None
+
+
+class BundleScoreInput(BaseModel):
+    """Satu paket rilis beserta bacaan indikatornya."""
+
+    bundle_key: str
+    readings: dict[str, ReadingInput]
+    extra_warnings: list[str] = Field(default_factory=list)
+
+
+class ScoreRequest(BaseModel):
+    """Permintaan evaluasi skor tunggal atau serentak [SERENTAK]."""
+
+    bundle_key: Optional[str] = None
+    readings: Optional[dict[str, ReadingInput]] = None
+    bundles: Optional[list[BundleScoreInput]] = None
+    market_regime: str = MarketRegime.NORMAL.value
+    macro_multiplier: str = "1.0"
+    force_multiplier: bool = False
+    dry_run: bool = False
+    allow_implausible: bool = False
+    save_local_journal: bool = False
+    extra_warnings: list[str] = Field(default_factory=list)
+
+
+class TelegramNotifyRequest(BaseModel):
+    """Permintaan pengiriman notifikasi Telegram (mode 'score' atau 'test')."""
+
+    mode: str = "score"  # "score" | "test"
+    bundle_key: Optional[str] = None
+    readings: Optional[dict[str, ReadingInput]] = None
+    bundles: Optional[list[BundleScoreInput]] = None
+    market_regime: str = MarketRegime.NORMAL.value
+    macro_multiplier: str = "1.0"
+    force_multiplier: bool = False
+    dry_run: bool = False
+    allow_implausible: bool = True
+    extra_warnings: list[str] = Field(default_factory=list)
+
+
+class JournalExportRequest(BaseModel):
+    """Permintaan ekspor baris jurnal 19 kolom ke CSV utf-8-sig."""
+
+    rows: list[dict[str, Any]] = Field(default_factory=list)
+
+
+# ==============================================================================
+# Helper Internal Serialisasi & Validasi Decimal
+# ==============================================================================
+def _get_settings() -> AppSettings:
+    """Muat konfigurasi runtime aktif (mendukung perubahan env var & mode Vercel)."""
+    return load_settings(base_dir=ROOT_DIR)
+
+
+def _signal_tone(bias: SignalBias) -> str:
+    """Kembalikan kode warna semantik UI untuk SignalBias."""
+    if bias == SignalBias.BULLISH:
+        return "green"
+    if bias == SignalBias.BEARISH:
+        return "red"
+    if bias == SignalBias.CONFLICT:
+        return "yellow"
+    return "gray"
+
+
+def _serialize_scoring_result(
+    result: ScoringResult,
+    *,
+    dry_run: bool,
+) -> dict[str, Any]:
+    """Serialisasi ScoringResult menjadi JSON presisi (seluruh Decimal berupa string eksak)."""
+    components_out: list[dict[str, Any]] = []
+    for comp in result.components:
+        components_out.append(
+            {
+                "indicator_key": comp.indicator_key,
+                "display_name": comp.display_name,
+                "unit": comp.unit.value,
+                "polarity": comp.polarity,
+                "historical_std_dev": str(comp.historical_std_dev),
+                "is_active": comp.is_active,
+                "actual": serialize_decimal(comp.actual),
+                "actual_display": format_indicator_value(comp.actual, comp.unit)
+                if comp.is_active
+                else "LEWATI",
+                "forecast": serialize_decimal(comp.forecast),
+                "forecast_display": format_indicator_value(comp.forecast, comp.unit),
+                "old_previous": serialize_decimal(comp.old_previous),
+                "old_previous_display": format_indicator_value(comp.old_previous, comp.unit),
+                "revised_previous": serialize_decimal(comp.revised_previous),
+                "revised_previous_display": format_indicator_value(
+                    comp.revised_previous, comp.unit
+                ),
+                "raw_weight": serialize_decimal(comp.raw_weight, places=4),
+                "normalized_weight": serialize_decimal(comp.normalized_weight, places=4),
+                "weight_pct": str(quantize_decimal(comp.normalized_weight * Decimal("100"), 1)),
+                "unclipped_z_score": serialize_decimal(comp.unclipped_z_score, places=4),
+                "z_score": serialize_decimal(comp.z_score, places=4),
+                "z_score_signed": (
+                    format_signed_decimal(comp.z_score) if comp.z_score is not None else None
+                ),
+                "was_capped": comp.was_capped,
+            }
+        )
+
+    return {
+        "bundle_key": result.bundle_key,
+        "bundle_name": result.bundle_name,
+        "run_mode": result.run_mode.value,
+        "run_mode_label": result.run_mode.label_id,
+        "market_regime": result.market_regime.value,
+        "market_regime_label": result.market_regime.label_id,
+        "regime_bearish_threshold": str(result.regime_rule.bearish_threshold),
+        "regime_bullish_threshold": str(result.regime_rule.bullish_threshold),
+        "regime_note": result.regime_rule.note,
+        "macro_multiplier": serialize_decimal(result.macro_multiplier, places=2),
+        "timestamp_utc": result.timestamp_utc.isoformat(),
+        "timestamp_et": result.timestamp_et,
+        "timestamp_wib": result.timestamp_wib,
+        "components": components_out,
+        "revision_indicator": result.revision_indicator,
+        "revision_indicator_name": (
+            INDICATORS[result.revision_indicator].display_name
+            if result.revision_indicator and result.revision_indicator in INDICATORS
+            else None
+        ),
+        "revision_z_score": serialize_decimal(result.revision_z_score, places=4),
+        "revision_z_score_signed": (
+            format_signed_decimal(result.revision_z_score)
+            if result.revision_z_score is not None
+            else None
+        ),
+        "revision_was_capped": result.revision_was_capped,
+        "primary_composite": serialize_decimal(result.primary_composite, places=4),
+        "primary_composite_signed": format_signed_decimal(result.primary_composite),
+        "revision_contribution": serialize_decimal(result.revision_contribution, places=4),
+        "revision_contribution_signed": format_signed_decimal(result.revision_contribution),
+        "raw_composite": serialize_decimal(result.raw_composite, places=4),
+        "raw_composite_signed": format_signed_decimal(result.raw_composite),
+        "final_composite": serialize_decimal(result.final_composite, places=4),
+        "final_composite_signed": format_signed_decimal(result.final_composite),
+        "magnitude": result.magnitude.value,
+        "magnitude_label": result.magnitude.label_id,
+        "signal_bias": result.signal_bias.value,
+        "signal_key": result.signal_bias.name,
+        "signal_tone": _signal_tone(result.signal_bias),
+        "has_hard_conflict": result.has_hard_conflict,
+        "conflict_reasons": list(result.conflict_reasons),
+        "warnings": list(result.warnings),
+        "normalization_notes": list(result.normalization_notes),
+        "checklist": list(PRE_EXECUTION_CHECKLIST),
+        "telegram_html": build_telegram_html(result, dry_run=dry_run),
+        "journal_row": build_journal_row(result),
+    }
+
+
+def _serialize_cross_bundle(
+    evaluation: CrossBundleEvaluation,
+    *,
+    dry_run: bool,
+) -> dict[str, Any]:
+    """Serialisasi hasil evaluasi konflik lintas-paket [SERENTAK]."""
+    if evaluation.status == CrossBundleStatus.CROSS_CONFLICT:
+        tone = "yellow"
+    elif evaluation.status in (CrossBundleStatus.ALIGNED, CrossBundleStatus.SINGLE_DOMINANT):
+        valid_bias = next(
+            (
+                r.signal_bias
+                for r in evaluation.results
+                if r.signal_bias in (SignalBias.BULLISH, SignalBias.BEARISH)
+            ),
+            SignalBias.NO_TRADE,
+        )
+        tone = _signal_tone(valid_bias)
+    else:
+        tone = "gray"
+
+    return {
+        "has_cross_conflict": evaluation.has_cross_conflict,
+        "status": evaluation.status.value,
+        "status_key": evaluation.status.name,
+        "tone": tone,
+        "conflict_summary": evaluation.conflict_summary,
+        "warnings": list(evaluation.warnings),
+        "telegram_html": build_cross_bundle_telegram_html(evaluation, dry_run=dry_run),
+    }
+
+
+def _normalize_bundle_inputs(
+    bundle_key: Optional[str],
+    readings: Optional[dict[str, ReadingInput]],
+    bundles: Optional[list[BundleScoreInput]],
+    extra_warnings: list[str],
+) -> list[BundleScoreInput]:
+    """Normalkan payload tunggal atau multi-paket menjadi daftar BundleScoreInput."""
+    if bundles is not None and len(bundles) > 0:
+        return bundles
+    if bundle_key is not None and readings is not None:
+        return [
+            BundleScoreInput(
+                bundle_key=bundle_key,
+                readings=readings,
+                extra_warnings=extra_warnings,
+            )
+        ]
+    raise HTTPException(
+        status_code=400,
+        detail="Payload wajib menyertakan 'bundle_key' + 'readings' atau daftar 'bundles'.",
+    )
+
+
+def _parse_and_score_bundles(
+    bundle_inputs: list[BundleScoreInput],
+    *,
+    market_regime_raw: str,
+    macro_multiplier_raw: str,
+    force_multiplier: bool,
+    allow_implausible: bool,
+) -> tuple[MarketRegime, Decimal, list[ScoringResult], Optional[CrossBundleEvaluation]]:
+    """Parse seluruh input string menjadi Decimal murni, cek batas wajar, lalu jalankan engine."""
+    try:
+        regime = MarketRegime(market_regime_raw.strip().upper())
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Regime pasar tidak dikenal: '{market_regime_raw}'.",
+        ) from exc
+
+    try:
+        multiplier, _ = validate_macro_multiplier(macro_multiplier_raw, clamp=False)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    resolved_items: list[tuple[ReleaseBundleSpec, dict[str, IndicatorReading], list[str]]] = []
+    plausibility_alerts: list[dict[str, str]] = []
+
+    for item in bundle_inputs:
+        try:
+            bundle = resolve_bundle(item.bundle_key)
+        except KeyError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        parsed_readings: dict[str, IndicatorReading] = {}
+        for raw_ind_key, r_in in item.readings.items():
+            ind_key = raw_ind_key.strip().upper()
+            if ind_key not in bundle.weights:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"Indikator '{ind_key}' bukan bagian dari paket '{bundle.key}'.",
+                )
+            spec = INDICATORS[ind_key]
+            notes: list[str] = []
+
+            def _parse_field(raw_val: Any, field_label: str) -> Optional[Decimal]:
+                if raw_val is None or (isinstance(raw_val, str) and not raw_val.strip()):
+                    return None
+                try:
+                    parsed = parse_economic_value(raw_val, spec.canonical_unit)
+                except ValueError as err:
+                    raise HTTPException(
+                        status_code=400,
+                        detail=f"Format salah pada {field_label} {spec.display_name}: {err}",
+                    ) from err
+                if parsed is None:
+                    return None
+                if parsed.normalization_note is not None:
+                    notes.append(f"{field_label} {spec.display_name}: {parsed.normalization_note}")
+                plaus = check_plausibility(ind_key, parsed.value)
+                if not plaus.is_plausible and plaus.message:
+                    plausibility_alerts.append(
+                        {
+                            "bundle_key": bundle.key,
+                            "indicator_key": ind_key,
+                            "field": field_label,
+                            "message": plaus.message,
+                        }
+                    )
+                return parsed.value
+
+            actual_val = _parse_field(r_in.actual, "Aktual")
+            forecast_val = _parse_field(r_in.forecast, "Forecast")
+            old_prev_val = _parse_field(r_in.old_previous, "Previous Lama")
+            rev_prev_val = _parse_field(r_in.revised_previous, "Revisi Previous")
+            if rev_prev_val is None and old_prev_val is not None:
+                rev_prev_val = old_prev_val
+
+            parsed_readings[ind_key] = IndicatorReading(
+                indicator_key=ind_key,
+                actual=actual_val,
+                forecast=forecast_val,
+                old_previous=old_prev_val,
+                revised_previous=rev_prev_val,
+                normalization_notes=tuple(notes),
+            )
+
+        resolved_items.append((bundle, parsed_readings, list(item.extra_warnings)))
+
+    if plausibility_alerts and not allow_implausible:
+        raise HTTPException(
+            status_code=422,
+            detail={
+                "code": "PLAUSIBILITY_CONFIRMATION_REQUIRED",
+                "message": (
+                    "Terdeteksi nilai di luar batas wajar indikator (pengaman typo). "
+                    "Periksa kembali angka Anda atau konfirmasi untuk tetap menghitung."
+                ),
+                "alerts": plausibility_alerts,
+            },
+        )
+
+    scored_results: list[ScoringResult] = []
+    for bundle, parsed_readings, extra_warns in resolved_items:
+        bundle_plaus_warns = [
+            a["message"] for a in plausibility_alerts if a["bundle_key"] == bundle.key
+        ]
+        try:
+            scored = evaluate_release(
+                bundle,
+                parsed_readings,
+                market_regime=regime,
+                macro_multiplier=multiplier,
+                force_multiplier=force_multiplier,
+                run_mode=RunMode.MANUAL_CLI,
+                extra_warnings=tuple(extra_warns + bundle_plaus_warns),
+            )
+        except ScoringValidationError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        scored_results.append(scored)
+
+    cross_eval: Optional[CrossBundleEvaluation] = None
+    if len(scored_results) >= 2:
+        cross_eval = evaluate_simultaneous_bundles(scored_results)
+
+    return regime, multiplier, scored_results, cross_eval
+
+
+# ==============================================================================
+# Endpoint REST API
+# ==============================================================================
+@app.get("/api/health")
+def api_health(check_schedule: bool = Query(default=True)) -> dict[str, Any]:
+    """Status sistem, versi aktif, waktu server (WIB & ET), dan status Bank Holiday."""
+    settings = _get_settings()
+    ts = now_utc()
+    thin_detected = False
+    thin_alert: Optional[str] = None
+    holiday_count = 0
+
+    if check_schedule:
+        try:
+            sched = fetch_enriched_schedule(settings, force_refresh=False)
+            thin_detected = sched.thin_liquidity_detected
+            thin_alert = sched.thin_liquidity_alert
+            holiday_count = len(sched.bank_holidays)
+        except Exception:
+            thin_detected = False
+            thin_alert = None
+
+    tg_configured = bool(
+        settings.telegram_enabled
+        and settings.telegram_bot_token
+        and settings.telegram_chat_id
+        and "REPLACE_WITH_YOUR_BOTFATHER_TOKEN" not in settings.telegram_bot_token
+    )
+
+    return {
+        "status": "ok",
+        "app_name": "Sistem Analisis Berita Ekonomi XAUUSD (Gold)",
+        "version": APP_VERSION,
+        "server_time_utc": ts.isoformat(),
+        "server_time_wib": format_wib(ts),
+        "server_time_et": format_et(ts),
+        "is_vercel": settings.is_vercel,
+        "calendar_provider": settings.calendar_provider.value,
+        "pin_required": bool(settings.app_access_pin),
+        "telegram_configured": tg_configured,
+        "default_regime": settings.market_regime.value,
+        "default_multiplier": serialize_decimal(settings.macro_multiplier, places=2),
+        "thin_liquidity_detected": thin_detected,
+        "thin_liquidity_alert": thin_alert,
+        "bank_holidays_count": holiday_count,
+    }
+
+
+@app.get("/api/bundles")
+def api_bundles() -> dict[str, Any]:
+    """Metadata lengkap 9 paket resmi, 19 indikator (termasuk PCE YoY), dan 5 regime."""
+    bundles_out: list[dict[str, Any]] = []
+    for b_key in ORDERED_BUNDLE_KEYS:
+        b = RELEASE_BUNDLES[b_key]
+        comps = []
+        for ind_key, weight in b.weights.items():
+            spec = INDICATORS[ind_key]
+            comps.append(
+                {
+                    "indicator_key": spec.key,
+                    "display_name": spec.display_name,
+                    "category": spec.category,
+                    "unit": spec.canonical_unit.value,
+                    "historical_std_dev": str(spec.historical_std_dev),
+                    "polarity": spec.polarity,
+                    "plausible_min": str(spec.plausible_min),
+                    "plausible_max": str(spec.plausible_max),
+                    "weight": str(weight),
+                    "weight_pct": int(weight * Decimal("100")),
+                    "is_revision_indicator": ind_key == b.primary_revision_indicator,
+                }
+            )
+        bundles_out.append(
+            {
+                "key": b.key,
+                "display_name": b.display_name,
+                "short_label": BUNDLE_SHORT_LABELS.get(b.key, b.key),
+                "is_single_release": b.is_single_release,
+                "primary_revision_indicator": b.primary_revision_indicator,
+                "revision_weight": str(b.revision_weight),
+                "revision_contribution_cap": str(b.revision_contribution_cap),
+                "revision_hard_conflict_z": (
+                    str(b.revision_hard_conflict_z)
+                    if b.revision_hard_conflict_z is not None
+                    else None
+                ),
+                "components": comps,
+            }
+        )
+
+    indicators_out = [
+        {
+            "key": spec.key,
+            "display_name": spec.display_name,
+            "category": spec.category,
+            "unit": spec.canonical_unit.value,
+            "historical_std_dev": str(spec.historical_std_dev),
+            "polarity": spec.polarity,
+            "plausible_min": str(spec.plausible_min),
+            "plausible_max": str(spec.plausible_max),
+        }
+        for spec in INDICATORS.values()
+    ]
+
+    regimes_out = [
+        {
+            "key": reg.value,
+            "label_id": reg.label_id,
+            "bearish_threshold": str(REGIME_RULES[reg].bearish_threshold),
+            "bullish_threshold": str(REGIME_RULES[reg].bullish_threshold),
+            "note": REGIME_RULES[reg].note,
+            "is_defensive": reg in DEFENSIVE_REGIMES,
+        }
+        for reg in MarketRegime
+    ]
+
+    radar_currencies_out = [
+        {
+            "currency": spec.currency,
+            "affected_pairs": list(spec.affected_pairs),
+            "xauusd_indirect_effect": spec.xauusd_indirect_effect,
+        }
+        for spec in NON_USD_RADAR_CURRENCIES.values()
+    ]
+
+    return {
+        "bundles": bundles_out,
+        "indicators": indicators_out,
+        "regimes": regimes_out,
+        "checklist": list(PRE_EXECUTION_CHECKLIST),
+        "non_usd_currencies": radar_currencies_out,
+        "journal_columns": list(JOURNAL_COLUMNS),
+    }
+
+
+@app.get("/api/schedule/usd")
+def api_schedule_usd(
+    show_all: bool = Query(default=False),
+    force_refresh: bool = Query(default=False),
+) -> dict[str, Any]:
+    """Jadwal berita USD terfilter XAUUSD (Tier-1 + FOMC/Fed Kualitatif + [SERENTAK] + Libur Bank)."""
+    settings = _get_settings()
+    schedule = fetch_enriched_schedule(settings, force_refresh=force_refresh)
+
+    events_out: list[dict[str, Any]] = []
+    hidden_ignored_count = 0
+    concurrent_warnings: list[str] = []
+
+    for group in schedule.groups:
+        if group.is_concurrent_high_impact and group.concurrency_warning:
+            concurrent_warnings.append(group.concurrency_warning)
+
+        official_bundles_in_slot = [
+            b for b in group.distinct_bundles if b in RELEASE_BUNDLES
+        ]
+
+        for evt in group.events:
+            if not show_all and evt.category == EventCategory.IGNORED:
+                hidden_ignored_count += 1
+                continue
+
+            is_concurrent = group.is_concurrent_high_impact and evt.category in (
+                EventCategory.NUMERIC_BUNDLE,
+                EventCategory.QUALITATIVE_HIGH,
+            )
+            events_out.append(
+                {
+                    "event_id": evt.event_id,
+                    "title": evt.title,
+                    "country": evt.country,
+                    "impact": evt.impact,
+                    "category": evt.category.value,
+                    "xau_impact_label": evt.xau_impact_label,
+                    "bundle_key": evt.bundle_key,
+                    "bundle_short_label": BUNDLE_SHORT_LABELS.get(evt.bundle_key or "", "-"),
+                    "indicator_key": evt.indicator_key,
+                    "timestamp_utc": evt.timestamp_utc.isoformat(),
+                    "timestamp_wib": evt.timestamp_wib,
+                    "timestamp_et": evt.timestamp_et,
+                    "forecast_raw": evt.forecast_raw or "-",
+                    "previous_raw": evt.previous_raw or "-",
+                    "actual_raw": evt.actual_raw or "-",
+                    "forecast": serialize_decimal(evt.forecast),
+                    "previous": serialize_decimal(evt.previous),
+                    "actual": serialize_decimal(evt.actual),
+                    "revised_previous": serialize_decimal(evt.revised_previous),
+                    "enriched_from": evt.enriched_from,
+                    "is_concurrent": is_concurrent,
+                    "concurrent_bundles": official_bundles_in_slot if is_concurrent else [],
+                }
+            )
+
+    holidays_out = [
+        {
+            "country": h.country,
+            "title": h.title,
+            "date_et": to_et(h.timestamp_utc).date().isoformat(),
+            "timestamp_wib": h.timestamp_wib,
+            "timestamp_et": h.timestamp_et,
+        }
+        for h in schedule.bank_holidays
+    ]
+
+    return {
+        "provider": schedule.provider,
+        "from_cache": schedule.from_cache,
+        "is_stale_cache": schedule.is_stale_cache,
+        "fetched_at_wib": format_wib(schedule.fetched_at_utc) if schedule.fetched_at_utc else None,
+        "fetched_at_et": format_et(schedule.fetched_at_utc) if schedule.fetched_at_utc else None,
+        "show_all": show_all,
+        "hidden_ignored_count": hidden_ignored_count,
+        "thin_liquidity_detected": schedule.thin_liquidity_detected,
+        "thin_liquidity_alert": schedule.thin_liquidity_alert,
+        "bank_holidays": holidays_out,
+        "concurrent_warnings": concurrent_warnings,
+        "warnings": list(schedule.warnings),
+        "events": events_out,
+    }
+
+
+@app.get("/api/schedule/radar")
+def api_schedule_radar(
+    include_medium: bool = Query(default=False),
+    currency: str = Query(default="ALL"),
+    force_refresh: bool = Query(default=False),
+) -> dict[str, Any]:
+    """Radar Berita Non-USD (Read-Only Volatility Awareness — EUR/GBP/JPY/CNY/AUD/CAD/CHF)."""
+    target_currency = currency.strip().upper()
+    if target_currency != "ALL" and target_currency not in NON_USD_RADAR_CURRENCIES:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                f"Mata uang '{currency}' tidak didukung pada Radar Non-USD. "
+                f"Pilih ALL atau salah satu: {', '.join(NON_USD_RADAR_CURRENCIES.keys())}."
+            ),
+        )
+
+    settings = _get_settings()
+    radar = fetch_non_usd_radar(
+        settings,
+        include_medium=include_medium,
+        currency=target_currency,
+        force_refresh=force_refresh,
+    )
+
+    events_out = [
+        {
+            "event_id": evt.event_id,
+            "currency": evt.currency,
+            "title": evt.title,
+            "impact": evt.impact,
+            "impact_label_id": evt.impact_label_id,
+            "timestamp_utc": evt.timestamp_utc.isoformat(),
+            "timestamp_wib": evt.timestamp_wib,
+            "timestamp_et": evt.timestamp_et,
+            "forecast_raw": evt.forecast_raw or "-",
+            "previous_raw": evt.previous_raw or "-",
+            "actual_raw": evt.actual_raw or "-",
+            "affected_pairs": list(evt.affected_pairs),
+            "xauusd_indirect_effect": evt.xauusd_indirect_effect,
+        }
+        for evt in radar.events
+    ]
+
+    return {
+        "provider": radar.provider,
+        "from_cache": radar.from_cache,
+        "is_stale_cache": radar.is_stale_cache,
+        "fetched_at_wib": format_wib(radar.fetched_at_utc) if radar.fetched_at_utc else None,
+        "include_medium": include_medium,
+        "currency": target_currency,
+        "read_only_notice": (
+            "Radar Berita Non-USD hanya untuk pemantauan volatilitas (read-only). "
+            "Mesin Z-Score hanya digunakan untuk data ekonomi AS -> XAUUSD."
+        ),
+        "currencies": {
+            curr: {
+                "affected_pairs": list(spec.affected_pairs),
+                "xauusd_indirect_effect": spec.xauusd_indirect_effect,
+            }
+            for curr, spec in NON_USD_RADAR_CURRENCIES.items()
+        },
+        "warnings": list(radar.warnings),
+        "events": events_out,
+    }
+
+
+@app.post("/api/score")
+def api_score(payload: ScoreRequest) -> dict[str, Any]:
+    """Jalankan mesin Z-Score Decimal presisi (tunggal, indikator bebas, atau [SERENTAK])."""
+    settings = _get_settings()
+    bundle_inputs = _normalize_bundle_inputs(
+        payload.bundle_key,
+        payload.readings,
+        payload.bundles,
+        payload.extra_warnings,
+    )
+
+    regime, requested_mult, scored_results, cross_eval = _parse_and_score_bundles(
+        bundle_inputs,
+        market_regime_raw=payload.market_regime,
+        macro_multiplier_raw=payload.macro_multiplier,
+        force_multiplier=payload.force_multiplier,
+        allow_implausible=payload.allow_implausible,
+    )
+
+    local_journal_saved = False
+    if payload.save_local_journal and not payload.dry_run and not settings.is_vercel:
+        journal = JournalLogger(settings.journal_path)
+        for res in scored_results:
+            write_res = journal.log_result(res, dry_run=False)
+            if write_res.written:
+                local_journal_saved = True
+
+    serialized_results = [
+        _serialize_scoring_result(res, dry_run=payload.dry_run) for res in scored_results
+    ]
+    serialized_cross = (
+        _serialize_cross_bundle(cross_eval, dry_run=payload.dry_run)
+        if cross_eval is not None
+        else None
+    )
+
+    return {
+        "dry_run": payload.dry_run,
+        "market_regime": regime.value,
+        "market_regime_label": regime.label_id,
+        "macro_multiplier_requested": serialize_decimal(requested_mult, places=2),
+        "macro_multiplier_effective": serialize_decimal(
+            scored_results[0].macro_multiplier, places=2
+        ),
+        "is_simultaneous": len(scored_results) >= 2,
+        "primary_result": serialized_results[0],
+        "results": serialized_results,
+        "cross_bundle": serialized_cross,
+        "journal_rows": [item["journal_row"] for item in serialized_results],
+        "checklist": list(PRE_EXECUTION_CHECKLIST),
+        "local_journal_saved": local_journal_saved,
+    }
+
+
+@app.post("/api/notify/telegram")
+def api_notify_telegram(
+    payload: TelegramNotifyRequest,
+    x_access_pin: Optional[str] = Header(default=None, alias="X-Access-Pin"),
+) -> dict[str, Any]:
+    """Kirim sinyal HTML ke Telegram (terproteksi PIN opsional APP_ACCESS_PIN & blokir dry_run)."""
+    settings = _get_settings()
+
+    if settings.app_access_pin:
+        provided = (x_access_pin or "").strip()
+        if not provided or not hmac.compare_digest(provided, settings.app_access_pin):
+            raise HTTPException(
+                status_code=401,
+                detail="PIN akses salah atau belum diisi. Masukkan PIN Telegram yang valid.",
+            )
+
+    notifier = TelegramNotifier.from_settings(settings)
+    mode = payload.mode.strip().lower()
+
+    if mode == "test":
+        tg_res = notifier.send_test_message(dry_run=payload.dry_run)
+        return {
+            "sent": tg_res.sent,
+            "dry_run": tg_res.dry_run,
+            "status_code": tg_res.status_code,
+            "attempts": tg_res.attempts,
+            "message": (
+                "Mode Latihan (Dry-Run) aktif: pengiriman pesan tes Telegram diblokir."
+                if tg_res.dry_run
+                else (
+                    "Pesan tes berhasil terkirim ke Telegram."
+                    if tg_res.sent
+                    else sanitize_secrets(
+                        tg_res.error or "Gagal mengirim pesan tes Telegram.",
+                        settings.secret_values(),
+                    )
+                )
+            ),
+            "error": (
+                sanitize_secrets(tg_res.error, settings.secret_values())
+                if tg_res.error
+                else None
+            ),
+            "message_preview": tg_res.message_preview,
+        }
+
+    bundle_inputs = _normalize_bundle_inputs(
+        payload.bundle_key,
+        payload.readings,
+        payload.bundles,
+        payload.extra_warnings,
+    )
+    _, _, scored_results, cross_eval = _parse_and_score_bundles(
+        bundle_inputs,
+        market_regime_raw=payload.market_regime,
+        macro_multiplier_raw=payload.macro_multiplier,
+        force_multiplier=payload.force_multiplier,
+        allow_implausible=payload.allow_implausible,
+    )
+
+    if cross_eval is not None:
+        tg_res = notifier.send_cross_bundle_alert(cross_eval, dry_run=payload.dry_run)
+    else:
+        tg_res = notifier.send_scoring_alert(scored_results[0], dry_run=payload.dry_run)
+
+    return {
+        "sent": tg_res.sent,
+        "dry_run": tg_res.dry_run,
+        "status_code": tg_res.status_code,
+        "attempts": tg_res.attempts,
+        "message": (
+            "Mode Latihan (Dry-Run) aktif: pengiriman sinyal Telegram diblokir."
+            if tg_res.dry_run
+            else (
+                "Sinyal analisis XAUUSD berhasil terkirim ke Telegram."
+                if tg_res.sent
+                else sanitize_secrets(
+                    tg_res.error or "Gagal mengirim sinyal ke Telegram.",
+                    settings.secret_values(),
+                )
+            )
+        ),
+        "error": (
+            sanitize_secrets(tg_res.error, settings.secret_values())
+            if tg_res.error
+            else None
+        ),
+        "message_preview": tg_res.message_preview,
+    }
+
+
+@app.post("/api/journal/export-csv")
+def api_journal_export_csv(payload: JournalExportRequest) -> Response:
+    """Ekspor baris jurnal ke file CSV 19 kolom ber-encoding utf-8-sig."""
+    csv_bytes = export_journal_rows_to_csv_bytes(payload.rows)
+    return Response(
+        content=csv_bytes,
+        media_type="text/csv; charset=utf-8",
+        headers={
+            "Content-Disposition": 'attachment; filename="news_journal.csv"',
+            "Cache-Control": "no-store",
+        },
+    )
+
+
+# Sajikan frontend statis dari public/ saat dijalankan lokal via `uvicorn api.index:app`
+PUBLIC_DIR: Path = ROOT_DIR / "public"
+if PUBLIC_DIR.exists():
+    app.mount("/", StaticFiles(directory=str(PUBLIC_DIR), html=True), name="public")

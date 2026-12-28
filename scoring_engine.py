@@ -521,3 +521,7 @@ def evaluate_cross_bundle_conflict(
         conflict_summary=None,
         warnings=(),
     )
+
+
+# Alias kompatibilitas untuk evaluasi paket serentak lintas-modul/API
+evaluate_simultaneous_bundles = evaluate_cross_bundle_conflict

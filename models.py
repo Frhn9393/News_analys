@@ -304,6 +304,52 @@ class ScheduleFetchResult:
     suggest_thin_liquidity: bool = False
     thin_liquidity_alert: Optional[str] = None
 
+    @property
+    def thin_liquidity_detected(self) -> bool:
+        """Alias eksplisit untuk status deteksi likuiditas tipis."""
+        return self.suggest_thin_liquidity
+
+
+@dataclass(frozen=True)
+class NonUsdCurrencySpec:
+    """Metadata pemetaan volatilitas mata uang Non-USD (read-only radar)."""
+
+    currency: str
+    affected_pairs: tuple[str, ...]
+    xauusd_indirect_effect: str
+
+
+@dataclass(frozen=True)
+class NonUsdRadarEvent:
+    """Satu event berita Non-USD pada Radar Volatilitas Harian (tanpa Z-Score)."""
+
+    event_id: str
+    currency: str
+    title: str
+    impact: str
+    impact_label_id: str
+    timestamp_utc: datetime
+    timestamp_et: str
+    timestamp_wib: str
+    forecast_raw: str
+    previous_raw: str
+    actual_raw: str
+    affected_pairs: tuple[str, ...]
+    xauusd_indirect_effect: str
+    provider: str
+
+
+@dataclass(frozen=True)
+class NonUsdRadarResult:
+    """Hasil pengambilan Radar Berita Non-USD dari feed ForexFactory."""
+
+    provider: str
+    events: tuple[NonUsdRadarEvent, ...]
+    from_cache: bool
+    is_stale_cache: bool
+    fetched_at_utc: Optional[datetime]
+    warnings: tuple[str, ...] = ()
+
 
 @dataclass(frozen=True)
 class TelegramDispatchResult:
@@ -346,6 +392,8 @@ class AppSettings:
     tradingeconomics_api_key: str
     macro_multiplier: Decimal
     market_regime: MarketRegime
+    app_access_pin: str = ""
+    is_vercel: bool = False
     config_warnings: tuple[str, ...] = field(default_factory=tuple)
 
     def secret_values(self) -> tuple[str, ...]:
@@ -354,5 +402,6 @@ class AppSettings:
             self.telegram_bot_token,
             self.finnhub_api_key,
             self.tradingeconomics_api_key,
+            self.app_access_pin,
         )
         return tuple(secret for secret in candidates if secret and len(secret.strip()) >= 4)

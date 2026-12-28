@@ -19,6 +19,7 @@ from config import (
     BUNDLE_SHORT_LABELS,
     DEFENSIVE_REGIMES,
     INDICATORS,
+    NON_USD_RADAR_CURRENCIES,
     REGIME_RULES,
     RELEASE_BUNDLES,
     load_settings,
@@ -32,6 +33,7 @@ from data_fetcher import (
     create_provider,
     extract_prefill_for_bundle,
     fetch_enriched_schedule,
+    fetch_non_usd_radar,
     find_concurrent_bundles_at_timestamp,
     poll_for_bundle_release,
 )
@@ -42,6 +44,7 @@ from models import (
     EventCategory,
     IndicatorReading,
     MarketRegime,
+    NonUsdRadarResult,
     ReleaseBundleSpec,
     RunMode,
     ScheduleFetchResult,
@@ -257,6 +260,74 @@ def _render_schedule(
                 box=box.ROUNDED,
             )
         )
+
+
+def _render_non_usd_radar(
+    radar: NonUsdRadarResult,
+    console: Console,
+    *,
+    currency: str = "ALL",
+    include_medium: bool = False,
+) -> None:
+    """Tampilkan Radar Berita Non-USD (read-only volatility awareness, tanpa Z-Score)."""
+    for warn in radar.warnings:
+        console.print(f"[bold yellow]! {warn}[/bold yellow]")
+
+    cache_state = "LIVE"
+    if radar.from_cache:
+        cache_state = "CACHE LAMA" if radar.is_stale_cache else "CACHE"
+
+    curr_label = "SEMUA (EUR/GBP/JPY/CNY/AUD/CAD/CHF)" if currency.upper() == "ALL" else currency.upper()
+    imp_label = "TINGGI + SEDANG" if include_medium else "TINGGI"
+
+    console.print(
+        Panel(
+            "Mode Pemantauan Volatilitas (Read-Only) — Tidak masuk mesin Z-Score.\n"
+            f"[dim]Filter Mata Uang: {curr_label}  |  Dampak: {imp_label}  |  "
+            f"Sumber: {radar.provider.upper()} ({cache_state})[/dim]",
+            title="Radar Berita Non-USD (Kesadaran Volatilitas Lintas-Pair)",
+            border_style="cyan",
+            box=box.ROUNDED,
+        )
+    )
+
+    if not radar.events:
+        console.print(
+            "[yellow]Tidak ada jadwal berita Non-USD yang cocok dengan filter saat ini.[/yellow]"
+        )
+        return
+
+    table = Table(
+        title=f"Radar Berita Non-USD ({radar.provider.upper()} | {cache_state})",
+        box=box.SIMPLE_HEAVY,
+        expand=True,
+        pad_edge=False,
+        padding=(0, 1),
+        show_lines=True,
+    )
+    table.add_column("Waktu (WIB / ET)", style="bold cyan", no_wrap=True)
+    table.add_column("Uang", justify="center", style="bold magenta", no_wrap=True)
+    table.add_column("Berita Non-USD", style="bold white", ratio=2)
+    table.add_column("Dampak", justify="center", no_wrap=True)
+    table.add_column("Pair Terdampak", style="cyan", ratio=2)
+    table.add_column("Efek ke XAUUSD", style="dim white", ratio=2)
+
+    for evt in radar.events:
+        imp_style = "bold red" if evt.impact_label_id == "TINGGI" else "yellow"
+        waktu_cell = (
+            f"{_format_compact_wib(evt.timestamp_utc)} WIB\n"
+            f"[dim cyan]{_format_compact_et(evt.timestamp_utc)}[/dim cyan]"
+        )
+        table.add_row(
+            waktu_cell,
+            evt.currency,
+            evt.title,
+            f"[{imp_style}]{evt.impact_label_id}[/{imp_style}]",
+            ", ".join(evt.affected_pairs),
+            evt.xauusd_indirect_effect,
+        )
+
+    console.print(table)
 
 
 def _prompt_value_with_guardrail(
@@ -1110,6 +1181,8 @@ def run_interactive_home(
             "[dim]- Cek koneksi Bot Telegram Anda[/dim]\n"
             "  [bold cyan][6][/bold cyan] [bold white]Toggle Mode Latihan[/bold white]    "
             "[dim]- Dry-Run (tanpa simpan/kirim)[/dim]\n"
+            "  [bold cyan][7][/bold cyan] [bold white]Radar Berita Non-USD[/bold white]   "
+            "[dim]- Pantau EUR/GBP/JPY/CNY/AUD/CAD/CHF[/dim]\n"
             "  [bold cyan][0][/bold cyan] [dim]Keluar[/dim]"
         )
 
@@ -1123,7 +1196,7 @@ def run_interactive_home(
             )
         )
 
-        choice = _safe_input("Pilih menu [0-6]: ")
+        choice = _safe_input("Pilih menu [0-7]: ")
         if choice == "0" or choice.lower() in ("q", "quit", "keluar", "exit"):
             console.print("[dim]Sampai jumpa! Selamat trading disiplin.[/dim]")
             return 0
@@ -1172,8 +1245,30 @@ def run_interactive_home(
             dry_run = not dry_run
             ket = "AKTIF (tidak kirim Telegram / tidak tulis CSV produksi)" if dry_run else "NONAKTIF (mode LIVE)"
             console.print(f"[bold yellow]Mode Latihan sekarang: {ket}.[/bold yellow]")
+        elif choice == "7":
+            valid_list = ", ".join(NON_USD_RADAR_CURRENCIES.keys())
+            raw_curr = _safe_input(f"Filter mata uang ({valid_list}, Enter = SEMUA): ").upper()
+            curr_filter = raw_curr if raw_curr in NON_USD_RADAR_CURRENCIES else "ALL"
+            if raw_curr and curr_filter == "ALL":
+                console.print(
+                    f"[yellow]Mata uang '{raw_curr}' tidak dikenal; menampilkan semua mata uang Non-USD.[/yellow]"
+                )
+            inc_med_raw = _safe_input("Sertakan berita dampak SEDANG (Medium)? [y/N]: ").lower()
+            inc_med = inc_med_raw in ("y", "ya", "yes")
+            radar = fetch_non_usd_radar(
+                settings,
+                include_medium=inc_med,
+                currency=curr_filter,
+                force_refresh=False,
+            )
+            _render_non_usd_radar(
+                radar,
+                console,
+                currency=curr_filter,
+                include_medium=inc_med,
+            )
         else:
-            console.print("[red]Pilihan tidak valid. Ketik angka 0 sampai 6.[/red]")
+            console.print("[red]Pilihan tidak valid. Ketik angka 0 sampai 7.[/red]")
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
@@ -1205,6 +1300,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--test-telegram",
         action="store_true",
         help="Kirim pesan tes HTML ke Telegram untuk verifikasi kredensial.",
+    )
+    mode_group.add_argument(
+        "--radar",
+        action="store_true",
+        help="Tampilkan Radar Berita Non-USD (EUR/GBP/JPY/CNY/AUD/CAD/CHF, read-only).",
     )
 
     parser.add_argument(
@@ -1258,6 +1358,17 @@ def build_arg_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Lewati pengisian otomatis Forecast/Previous di mode --manual.",
     )
+    parser.add_argument(
+        "--include-medium",
+        action="store_true",
+        help="Sertakan berita dampak SEDANG (Medium) pada mode --radar.",
+    )
+    parser.add_argument(
+        "--currency",
+        type=str,
+        default="ALL",
+        help="Filter mata uang untuk --radar (ALL, EUR, GBP, JPY, CNY, AUD, CAD, CHF).",
+    )
     return parser
 
 
@@ -1290,6 +1401,28 @@ def main(argv: Optional[list[str]] = None) -> int:
                 force_refresh=args.force_refresh,
             )
             _render_schedule(schedule, console, show_all=args.show_all)
+            return 0
+
+        if args.radar:
+            curr = args.currency.strip().upper()
+            if curr != "ALL" and curr not in NON_USD_RADAR_CURRENCIES:
+                console.print(
+                    f"[bold red]Parameter --currency '{args.currency}' tidak valid.[/bold red] "
+                    f"Pilih ALL atau: {', '.join(NON_USD_RADAR_CURRENCIES.keys())}."
+                )
+                return 2
+            radar = fetch_non_usd_radar(
+                settings,
+                include_medium=args.include_medium,
+                currency=curr,
+                force_refresh=args.force_refresh,
+            )
+            _render_non_usd_radar(
+                radar,
+                console,
+                currency=curr,
+                include_medium=args.include_medium,
+            )
             return 0
 
         if args.manual:

@@ -1,10 +1,26 @@
-# Runtime directories and secrets
+# Secrets & local environment files (NEVER commit real credentials)
 .env
+.env.*
+!.env.example
+
+# Python virtual environments & bytecode
 .venv/
+venv/
 __pycache__/
 *.py[cod]
+*$py.class
 .pytest_cache/
+
+# Runtime caches, state & production journal logs
 cache/
 state/
 logs/
 news_journal.csv
+*calendar*.json
+
+# Vercel local deployment metadata
+.vercel/
+
+# OS & editor artifacts
+.DS_Store
+Thumbs.db

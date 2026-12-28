@@ -27,6 +27,7 @@ from config import (
     INDICATOR_TO_BUNDLE,
     INDICATORS,
     MAJOR_HOLIDAY_CURRENCIES,
+    NON_USD_RADAR_CURRENCIES,
     QUALITATIVE_XAU_KEYWORDS,
     RELEASE_BUNDLES,
     SECONDARY_REGIONAL_PMI_KEYWORDS,
@@ -38,6 +39,8 @@ from models import (
     EventCategory,
     EventGroup,
     IndicatorReading,
+    NonUsdRadarEvent,
+    NonUsdRadarResult,
     ReleaseBundleSpec,
     ScheduleFetchResult,
     UnitType,
@@ -60,6 +63,14 @@ POLL_HTTP_TIMEOUT: tuple[float, float] = (3.0, 5.0)
 ENRICH_MATCH_TOLERANCE_SECONDS: int = 5 * 60  # Toleransi pencocokan +/- 5 menit
 
 _WHITESPACE_RE = re.compile(r"\s+")
+
+# Cache in-memory level modul sebagai cadangan/pendamping saat filesystem serverless read-only
+_MEMORY_CACHE: dict[str, tuple[datetime, list[dict[str, Any]]]] = {}
+
+
+def clear_memory_cache() -> None:
+    """Bersihkan cache in-memory level modul (berguna untuk pengujian unit)."""
+    _MEMORY_CACHE.clear()
 
 
 class ProviderFallbackError(RuntimeError):
@@ -546,13 +557,21 @@ class BiquoteProvider(BaseCalendarProvider):
                 except ValueError:
                     fetched_dt = None
             return fetched_dt, data["events"]
+        mem_hit = _MEMORY_CACHE.get(str(self.cache_path))
+        if mem_hit is not None:
+            return mem_hit[0], mem_hit[1]
         return None, None
 
     def _write_cache(self, raw_events: list[dict[str, Any]], fetched_at: datetime) -> None:
-        atomic_write_json(
-            self.cache_path,
-            {"fetched_at_utc": fetched_at.isoformat(), "events": raw_events},
-        )
+        _MEMORY_CACHE[str(self.cache_path)] = (fetched_at, raw_events)
+        try:
+            atomic_write_json(
+                self.cache_path,
+                {"fetched_at_utc": fetched_at.isoformat(), "events": raw_events},
+            )
+        except OSError:
+            # Tetap berjalan mulus memakai in-memory cache jika filesystem read-only
+            return
 
     @staticmethod
     def _parse_biquote_number(
@@ -864,29 +883,87 @@ class ForexFactoryProvider(BaseCalendarProvider):
         self._session = session if session is not None else requests.Session()
 
     def _read_cache(self) -> tuple[Optional[datetime], Optional[list[dict[str, Any]]]]:
-        """Baca payload cache dari disk."""
+        """Baca payload cache dari disk dengan fallback ke in-memory TTL cache."""
         data = safe_read_json(self.cache_path, default=None)
-        if data is None:
-            return None, None
-        if isinstance(data, dict) and isinstance(data.get("events"), list):
-            fetched_raw = data.get("fetched_at_utc")
-            fetched_dt: Optional[datetime] = None
-            if isinstance(fetched_raw, str):
-                try:
-                    fetched_dt = parse_iso_timestamp(fetched_raw)
-                except ValueError:
-                    fetched_dt = None
-            return fetched_dt, data["events"]
-        if isinstance(data, list):
-            return None, data
+        if data is not None:
+            if isinstance(data, dict) and isinstance(data.get("events"), list):
+                fetched_raw = data.get("fetched_at_utc")
+                fetched_dt: Optional[datetime] = None
+                if isinstance(fetched_raw, str):
+                    try:
+                        fetched_dt = parse_iso_timestamp(fetched_raw)
+                    except ValueError:
+                        fetched_dt = None
+                return fetched_dt, data["events"]
+            if isinstance(data, list):
+                return None, data
+        mem_hit = _MEMORY_CACHE.get(str(self.cache_path))
+        if mem_hit is not None:
+            return mem_hit[0], mem_hit[1]
         return None, None
 
     def _write_cache(self, raw_events: list[dict[str, Any]], fetched_at: datetime) -> None:
+        _MEMORY_CACHE[str(self.cache_path)] = (fetched_at, raw_events)
         envelope = {
             "fetched_at_utc": fetched_at.isoformat(),
             "events": raw_events,
         }
-        atomic_write_json(self.cache_path, envelope)
+        try:
+            atomic_write_json(self.cache_path, envelope)
+        except OSError:
+            return
+
+    def fetch_raw_events(
+        self,
+        *,
+        force_refresh: bool = False,
+        reference_utc: Optional[datetime] = None,
+    ) -> tuple[list[dict[str, Any]], bool, bool, Optional[datetime], tuple[str, ...]]:
+        """Ambil daftar mentah ForexFactory (pakai cache 20m + in-memory + stale fallback)."""
+        current_utc = reference_utc if reference_utc is not None else now_utc()
+        cached_at, cached_rows = self._read_cache()
+        warnings_list: list[str] = []
+
+        if (
+            not force_refresh
+            and cached_rows is not None
+            and cached_at is not None
+            and (current_utc - cached_at).total_seconds() < self.ttl_seconds
+        ):
+            return cached_rows, True, False, cached_at, ()
+
+        fetch_error: Optional[str] = None
+        try:
+            response = self._session.get(
+                self.calendar_url,
+                headers={"User-Agent": USER_AGENT, "Accept": "application/json"},
+                timeout=PROVIDER_TIMEOUT,
+            )
+            if response.status_code == 429:
+                fetch_error = "ForexFactory membatasi permintaan (HTTP 429)."
+            elif response.status_code != 200:
+                fetch_error = f"ForexFactory mengembalikan HTTP {response.status_code}."
+            else:
+                payload = response.json()
+                if not isinstance(payload, list):
+                    fetch_error = "ForexFactory mengembalikan format JSON tidak sesuai."
+                else:
+                    self._write_cache(payload, current_utc)
+                    return payload, False, False, current_utc, ()
+        except (requests.RequestException, ValueError) as exc:
+            fetch_error = f"Gagal mengambil data ForexFactory: {sanitize_secrets(str(exc))}"
+
+        if cached_rows is not None:
+            stale_ts = format_wib(cached_at) if cached_at is not None else "waktu tidak diketahui"
+            warnings_list.append(
+                f"PERINGATAN: {fetch_error} Menggunakan cache lama dari {stale_ts}."
+            )
+            return cached_rows, True, True, cached_at, tuple(warnings_list)
+
+        warnings_list.append(
+            f"PERINGATAN: {fetch_error} Tidak ada cache jadwal tersedia."
+        )
+        return [], False, False, None, tuple(warnings_list)
 
     def _parse_ff_events(
         self,
@@ -1484,6 +1561,97 @@ def extract_prefill_for_bundle(
         extra_warnings.append(chosen_group.concurrency_warning)
 
     return prefill, tuple(extra_warnings), chosen_group.timestamp_utc
+
+
+def parse_non_usd_radar_events(
+    raw_events: Sequence[dict[str, Any]],
+    *,
+    include_medium: bool = False,
+    currency: str = "ALL",
+    provider_name: str = "forexfactory",
+) -> tuple[NonUsdRadarEvent, ...]:
+    """Parse feed ForexFactory menjadi Radar Berita Non-USD (read-only volatility awareness)."""
+    target_curr = currency.strip().upper()
+    allowed_impacts = {"high", "medium"} if include_medium else {"high"}
+    radar_events: list[NonUsdRadarEvent] = []
+
+    for idx, row in enumerate(raw_events):
+        if not isinstance(row, dict):
+            continue
+        curr = _normalize_country_currency(str(row.get("country", "")))
+        if curr not in NON_USD_RADAR_CURRENCIES:
+            continue
+        if target_curr != "ALL" and curr != target_curr:
+            continue
+
+        impact_raw = str(row.get("impact", "")).strip()
+        impact_low = impact_raw.lower()
+        if impact_low not in allowed_impacts:
+            continue
+
+        title = str(row.get("title", "")).strip()
+        raw_date = str(row.get("date", "")).strip()
+        if not title or not raw_date:
+            continue
+        try:
+            ts_utc = parse_iso_timestamp(raw_date)
+        except ValueError:
+            continue
+
+        spec = NON_USD_RADAR_CURRENCIES[curr]
+        impact_label_id = "TINGGI" if impact_low == "high" else "SEDANG"
+        radar_events.append(
+            NonUsdRadarEvent(
+                event_id=f"radar:{curr}:{ts_utc.strftime('%Y%m%dT%H%M')}:{idx}",
+                currency=curr,
+                title=title,
+                impact=impact_raw or impact_label_id,
+                impact_label_id=impact_label_id,
+                timestamp_utc=ts_utc,
+                timestamp_et=format_et(ts_utc),
+                timestamp_wib=format_wib(ts_utc),
+                forecast_raw=str(row.get("forecast", "") or "").strip(),
+                previous_raw=str(row.get("previous", "") or "").strip(),
+                actual_raw=str(row.get("actual", "") or "").strip(),
+                affected_pairs=spec.affected_pairs,
+                xauusd_indirect_effect=spec.xauusd_indirect_effect,
+                provider=provider_name,
+            )
+        )
+
+    radar_events.sort(key=lambda evt: (evt.timestamp_utc, evt.currency, evt.title))
+    return tuple(radar_events)
+
+
+def fetch_non_usd_radar(
+    settings: AppSettings,
+    *,
+    include_medium: bool = False,
+    currency: str = "ALL",
+    force_refresh: bool = False,
+    reference_utc: Optional[datetime] = None,
+    ff_provider: Optional[ForexFactoryProvider] = None,
+) -> NonUsdRadarResult:
+    """Ambil Radar Berita Non-USD (EUR/GBP/JPY/CNY/AUD/CAD/CHF) dari feed ForexFactory."""
+    provider = ff_provider if ff_provider is not None else ForexFactoryProvider(settings.ff_cache_path)
+    raw_rows, from_cache, is_stale, fetched_at, warnings_tuple = provider.fetch_raw_events(
+        force_refresh=force_refresh,
+        reference_utc=reference_utc,
+    )
+    events = parse_non_usd_radar_events(
+        raw_rows,
+        include_medium=include_medium,
+        currency=currency,
+        provider_name=provider.provider_name,
+    )
+    return NonUsdRadarResult(
+        provider=provider.provider_name,
+        events=events,
+        from_cache=from_cache,
+        is_stale_cache=is_stale,
+        fetched_at_utc=fetched_at,
+        warnings=warnings_tuple,
+    )
 
 
 def find_concurrent_bundles_at_timestamp(

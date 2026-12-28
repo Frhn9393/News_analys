@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import os
+import tempfile
+from contextlib import suppress
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Optional
@@ -14,10 +16,13 @@ from models import (
     CalendarProviderType,
     IndicatorSpec,
     MarketRegime,
+    NonUsdCurrencySpec,
     RegimeRule,
     ReleaseBundleSpec,
     UnitType,
 )
+
+IS_VERCEL: bool = bool(os.getenv("VERCEL"))
 
 # ==============================================================================
 # Konstanta Kuantitatif (Aritmatika Decimal Presisi Penuh)
@@ -96,6 +101,47 @@ SECONDARY_REGIONAL_PMI_KEYWORDS: tuple[str, ...] = (
 
 MAJOR_HOLIDAY_CURRENCIES: frozenset[str] = frozenset({"USD", "EUR", "GBP", "JPY"})
 BANK_HOLIDAY_KEYWORDS: tuple[str, ...] = ("bank holiday", "market holiday")
+
+# ==============================================================================
+# Radar Berita Non-USD (Read-Only Volatility Awareness — Tanpa Z-Score)
+# ==============================================================================
+NON_USD_RADAR_CURRENCIES: dict[str, NonUsdCurrencySpec] = {
+    "EUR": NonUsdCurrencySpec(
+        currency="EUR",
+        affected_pairs=("EURUSD", "EURJPY", "EURGBP", "EURCHF"),
+        xauusd_indirect_effect="Tidak Langsung (Sedang) — Bobot DXY ~57,6%",
+    ),
+    "GBP": NonUsdCurrencySpec(
+        currency="GBP",
+        affected_pairs=("GBPUSD", "GBPJPY", "EURGBP"),
+        xauusd_indirect_effect="Tidak Langsung (Kecil–Sedang) — Bobot DXY ~11,9%",
+    ),
+    "JPY": NonUsdCurrencySpec(
+        currency="JPY",
+        affected_pairs=("USDJPY", "EURJPY", "GBPJPY", "AUDJPY"),
+        xauusd_indirect_effect="Tidak Langsung (Sedang) — Bobot DXY ~13,6% & Safe-Haven",
+    ),
+    "CNY": NonUsdCurrencySpec(
+        currency="CNY",
+        affected_pairs=("AUDUSD", "NZDUSD", "USDCNH", "XAUUSD"),
+        xauusd_indirect_effect="Sedang (Sesi Asia) — Permintaan Emas Fisik & Sentimen Risiko",
+    ),
+    "AUD": NonUsdCurrencySpec(
+        currency="AUD",
+        affected_pairs=("AUDUSD", "AUDJPY"),
+        xauusd_indirect_effect="Minimal",
+    ),
+    "CAD": NonUsdCurrencySpec(
+        currency="CAD",
+        affected_pairs=("USDCAD", "CADJPY"),
+        xauusd_indirect_effect="Minimal",
+    ),
+    "CHF": NonUsdCurrencySpec(
+        currency="CHF",
+        affected_pairs=("USDCHF", "EURCHF"),
+        xauusd_indirect_effect="Kecil — Aliran Safe-Haven",
+    ),
+}
 
 PRE_EXECUTION_CHECKLIST: tuple[str, ...] = (
     "[ ] Arah DXY Terkonfirmasi",
@@ -639,13 +685,26 @@ def _parse_bool_env(raw: Optional[str], default: bool) -> bool:
     return default
 
 
-def ensure_runtime_dirs(base_dir: Path) -> tuple[Path, Path, Path]:
-    """Pastikan folder cache/, state/, dan logs/ tersedia di bawah base_dir."""
-    cache_dir = base_dir / "cache"
-    state_dir = base_dir / "state"
-    logs_dir = base_dir / "logs"
+def is_vercel_runtime() -> bool:
+    """Deteksi apakah aplikasi berjalan di lingkungan Vercel Serverless (read-only FS)."""
+    return bool(os.getenv("VERCEL"))
+
+
+def ensure_runtime_dirs(base_dir: Path, *, vercel_mode: Optional[bool] = None) -> tuple[Path, Path, Path]:
+    """Pastikan folder cache/, state/, dan logs/ tersedia (otomatis ke /tmp saat di Vercel)."""
+    in_vercel = is_vercel_runtime() if vercel_mode is None else vercel_mode
+    if in_vercel:
+        # Di Linux/Vercel, tempfile.gettempdir() == '/tmp' -> '/tmp/xauusd_cache'
+        runtime_root = Path(tempfile.gettempdir()) / "xauusd_cache"
+    else:
+        runtime_root = base_dir
+
+    cache_dir = runtime_root / "cache"
+    state_dir = runtime_root / "state"
+    logs_dir = runtime_root / "logs"
     for directory in (cache_dir, state_dir, logs_dir):
-        directory.mkdir(parents=True, exist_ok=True)
+        with suppress(OSError):
+            directory.mkdir(parents=True, exist_ok=True)
     return cache_dir, state_dir, logs_dir
 
 
@@ -659,12 +718,14 @@ def load_settings(
     if dotenv_path.exists():
         load_dotenv(dotenv_path=dotenv_path, override=False)
 
-    cache_dir, state_dir, logs_dir = ensure_runtime_dirs(resolved_base)
+    in_vercel = is_vercel_runtime()
+    cache_dir, state_dir, logs_dir = ensure_runtime_dirs(resolved_base, vercel_mode=in_vercel)
     warnings_list: list[str] = []
 
     telegram_bot_token = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
     telegram_chat_id = os.getenv("TELEGRAM_CHAT_ID", "").strip()
     telegram_enabled = _parse_bool_env(os.getenv("TELEGRAM_ENABLED"), default=True)
+    app_access_pin = os.getenv("APP_ACCESS_PIN", "").strip()
 
     raw_provider = os.getenv("CALENDAR_PROVIDER", "biquote").strip().lower()
     try:
@@ -683,7 +744,11 @@ def load_settings(
     if mult_warning is not None:
         warnings_list.append(mult_warning)
 
-    raw_regime = os.getenv("MARKET_REGIME", MarketRegime.NORMAL.value).strip().upper()
+    raw_regime = (
+        os.getenv("MARKET_REGIME")
+        or os.getenv("DEFAULT_REGIME")
+        or MarketRegime.NORMAL.value
+    ).strip().upper()
     try:
         market_regime = MarketRegime(raw_regime)
     except ValueError:
@@ -709,5 +774,7 @@ def load_settings(
         tradingeconomics_api_key=tradingeconomics_api_key,
         macro_multiplier=macro_multiplier,
         market_regime=market_regime,
+        app_access_pin=app_access_pin,
+        is_vercel=in_vercel,
         config_warnings=tuple(warnings_list),
     )

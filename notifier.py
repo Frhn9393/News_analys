@@ -8,11 +8,23 @@ import time
 from typing import Optional, Sequence
 
 import requests
-from rich import box
-from rich.console import Console, Group
-from rich.panel import Panel
-from rich.table import Table
-from rich.text import Text
+
+try:
+    from rich import box
+    from rich.console import Console, Group
+    from rich.panel import Panel
+    from rich.table import Table
+    from rich.text import Text
+
+    HAS_RICH = True
+except ImportError:  # pragma: no cover - fallback ringan pada serverless tanpa rich
+    HAS_RICH = False
+    box = None  # type: ignore[assignment]
+    Console = None  # type: ignore[assignment,misc]
+    Group = None  # type: ignore[assignment,misc]
+    Panel = None  # type: ignore[assignment,misc]
+    Table = None  # type: ignore[assignment,misc]
+    Text = None  # type: ignore[assignment,misc]
 
 from config import INDICATORS, PRE_EXECUTION_CHECKLIST
 from models import (
@@ -82,6 +94,9 @@ def render_terminal_dashboard(
     dry_run: bool = False,
 ) -> None:
     """Tampilkan dashboard hasil analisis berita XAUUSD seketika di terminal."""
+    if not HAS_RICH:
+        print(f"[{result.signal_bias.value}] {result.bundle_name} | Skor: {format_signed_decimal(result.final_composite)}")
+        return
     active_console = console if console is not None else Console()
     text_style, border_style = _signal_style(result.signal_bias)
     def safe(txt: str) -> str:
@@ -264,6 +279,9 @@ def render_cross_bundle_summary(
     dry_run: bool = False,
 ) -> None:
     """Tampilkan ringkasan gabungan lintas-paket untuk rilis [SERENTAK]."""
+    if not HAS_RICH:
+        print(f"[{evaluation.status.value}] {evaluation.conflict_summary or ''}")
+        return
     active_console = console if console is not None else Console()
 
     def safe(txt: str) -> str:

@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import csv
+import io
 import json
 from pathlib import Path
-from typing import Optional
+from typing import Any, Mapping, Optional, Sequence
 
 from models import JournalWriteResult, ScoringResult
 from utils import serialize_decimal
@@ -56,6 +57,59 @@ def serialize_components_json(result: ScoringResult) -> str:
     return json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
 
 
+def build_journal_row(
+    result: ScoringResult,
+    *,
+    xau_move_1m: str = "",
+    xau_move_5m: str = "",
+    xau_move_15m: str = "",
+    max_spread: str = "",
+    execution_notes: str = "",
+) -> dict[str, str]:
+    """Bangun satu kamus baris 19 kolom sesuai skema news_journal.csv."""
+    combined_warnings = list(result.conflict_reasons) + list(result.warnings)
+    return {
+        "Timestamp_WIB": result.timestamp_wib,
+        "Timestamp_ET": result.timestamp_et,
+        "Run_Mode": result.run_mode.value,
+        "Bundle_Name": result.bundle_name,
+        "Market_Regime": result.market_regime.value,
+        "Macro_Multiplier": serialize_decimal(result.macro_multiplier, places=2) or "",
+        "Components_JSON": serialize_components_json(result),
+        "Primary_Composite": serialize_decimal(result.primary_composite, places=4) or "",
+        "Revision_Contribution": serialize_decimal(result.revision_contribution, places=4) or "",
+        "Raw_Composite": serialize_decimal(result.raw_composite, places=4) or "",
+        "Final_Composite": serialize_decimal(result.final_composite, places=4) or "",
+        "Magnitude": result.magnitude.value,
+        "Signal_Bias": result.signal_bias.value,
+        "Warnings": " | ".join(combined_warnings),
+        "XAU_Move_1m": xau_move_1m,
+        "XAU_Move_5m": xau_move_5m,
+        "XAU_Move_15m": xau_move_15m,
+        "Max_Spread": max_spread,
+        "Execution_Notes": execution_notes,
+    }
+
+
+def export_journal_rows_to_csv_bytes(rows: Sequence[Mapping[str, Any]]) -> bytes:
+    """Konversi daftar baris jurnal (19 kolom) menjadi bytes CSV ber-BOM utf-8-sig."""
+    buffer = io.StringIO()
+    writer = csv.DictWriter(
+        buffer,
+        fieldnames=JOURNAL_COLUMNS,
+        extrasaction="ignore",
+        lineterminator="\r\n",
+    )
+    writer.writeheader()
+    for row in rows:
+        sanitized_row = {
+            col: "" if row.get(col) is None else str(row.get(col))
+            for col in JOURNAL_COLUMNS
+        }
+        writer.writerow(sanitized_row)
+    return buffer.getvalue().encode("utf-8-sig")
+
+
 class JournalLogger:
     """Menambahkan catatan evaluasi rilis ke news_journal.csv dengan encoding utf-8-sig."""
 
@@ -101,28 +155,14 @@ class JournalLogger:
         target_path.parent.mkdir(parents=True, exist_ok=True)
         needs_header = (not target_path.exists()) or target_path.stat().st_size == 0
 
-        combined_warnings = list(result.conflict_reasons) + list(result.warnings)
-        row = {
-            "Timestamp_WIB": result.timestamp_wib,
-            "Timestamp_ET": result.timestamp_et,
-            "Run_Mode": result.run_mode.value,
-            "Bundle_Name": result.bundle_name,
-            "Market_Regime": result.market_regime.value,
-            "Macro_Multiplier": serialize_decimal(result.macro_multiplier, places=2) or "",
-            "Components_JSON": serialize_components_json(result),
-            "Primary_Composite": serialize_decimal(result.primary_composite, places=4) or "",
-            "Revision_Contribution": serialize_decimal(result.revision_contribution, places=4) or "",
-            "Raw_Composite": serialize_decimal(result.raw_composite, places=4) or "",
-            "Final_Composite": serialize_decimal(result.final_composite, places=4) or "",
-            "Magnitude": result.magnitude.value,
-            "Signal_Bias": result.signal_bias.value,
-            "Warnings": " | ".join(combined_warnings),
-            "XAU_Move_1m": xau_move_1m,
-            "XAU_Move_5m": xau_move_5m,
-            "XAU_Move_15m": xau_move_15m,
-            "Max_Spread": max_spread,
-            "Execution_Notes": execution_notes,
-        }
+        row = build_journal_row(
+            result,
+            xau_move_1m=xau_move_1m,
+            xau_move_5m=xau_move_5m,
+            xau_move_15m=xau_move_15m,
+            max_spread=max_spread,
+            execution_notes=execution_notes,
+        )
 
         with target_path.open("a", encoding="utf-8-sig", newline="") as csv_file:
             writer = csv.DictWriter(csv_file, fieldnames=JOURNAL_COLUMNS)

@@ -1,0 +1,403 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="color-scheme" content="dark">
+  <title>Sistem Analisis Berita Ekonomi XAUUSD (Gold)</title>
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Header Bar -->
+    <header class="topbar">
+      <div class="brand">
+        <div class="brand-badge" aria-hidden="true">Au</div>
+        <div>
+          <h1 class="brand-title">Analisis Berita Ekonomi XAUUSD (Gold)</h1>
+          <p class="brand-subtitle">Mesin Kuantitatif Decimal Presisi &bull; Filter FOMC/Fed &bull; Radar Non-USD</p>
+        </div>
+      </div>
+
+      <div class="status-cluster">
+        <div class="clock-box" aria-live="off">
+          <div class="clock-line"><span class="clock-label">WIB</span> <span id="clock-wib" class="mono">--:--:--</span></div>
+          <div class="clock-line"><span class="clock-label">ET</span> <span id="clock-et" class="mono">--:--:--</span></div>
+        </div>
+        <div class="badge-stack">
+          <span id="badge-runtime" class="pill pill-muted">Memuat...</span>
+          <span id="badge-telegram" class="pill pill-muted">Telegram: --</span>
+          <span id="badge-pin" class="pill pill-muted" hidden>PIN Aktif</span>
+        </div>
+      </div>
+    </header>
+
+    <!-- Banner Peringatan Likuiditas Tipis (Bank Holiday H / H+1) -->
+    <section id="thin-liquidity-banner" class="alert-banner alert-warning" hidden aria-live="polite">
+      <div class="alert-banner-body">
+        <strong class="alert-banner-title">PERINGATAN LIKUIDITAS TIPIS (BANK HOLIDAY TERDETEKSI)</strong>
+        <p id="thin-liquidity-text"></p>
+      </div>
+      <button type="button" id="btn-apply-thin-regime" class="btn btn-warning-outline">
+        Aktifkan Regime THIN_LIQUIDITY
+      </button>
+    </section>
+
+    <!-- Toast Pemberitahuan -->
+    <div id="toast-region" class="toast-region" aria-live="polite" aria-atomic="true"></div>
+
+    <!-- Navigasi 4 Tab Utama (ARIA Tablist) -->
+    <nav class="tabs-shell" aria-label="Navigasi Dashboard XAUUSD">
+      <div class="tablist" role="tablist" aria-label="Menu Utama Analisis XAUUSD">
+        <button type="button" role="tab" id="tab-calculator" class="tab-btn" aria-selected="true" tabindex="0">
+          Kalkulator &amp; Sinyal XAUUSD
+        </button>
+        <button type="button" role="tab" id="tab-usd-schedule" class="tab-btn" aria-selected="false" tabindex="-1">
+          Jadwal Berita USD (XAUUSD)
+        </button>
+        <button type="button" role="tab" id="tab-nonusd-radar" class="tab-btn" aria-selected="false" tabindex="-1">
+          Radar Berita Non-USD
+        </button>
+        <button type="button" role="tab" id="tab-journal" class="tab-btn" aria-selected="false" tabindex="-1">
+          Jurnal Kalibrasi <span id="journal-count-badge" class="count-chip">0</span>
+        </button>
+      </div>
+    </nav>
+
+    <main class="main-content">
+      <!-- ================================================================ -->
+      <!-- TAB 1: KALKULATOR & SINYAL XAUUSD                                -->
+      <!-- ================================================================ -->
+      <section id="panel-calculator" role="tabpanel" aria-labelledby="tab-calculator" class="tabpanel">
+        <div class="panel-inner calc-layout">
+          <!-- Kolom Kiri: Form Input -->
+          <div class="card">
+            <div class="card-header">
+              <div>
+                <h2 class="card-title">Input Data Rilis Berita AS</h2>
+                <p class="card-desc">Mendukung format US &amp; Indonesia: <code>0.3%</code>, <code>0,3%</code>, <code>-0,2%</code>, <code>250K</code>, <code>250,000</code>, <code>1.2M</code>, <code>0.0%</code>.</p>
+              </div>
+              <button type="button" id="btn-prefill-schedule" class="btn btn-secondary">
+                Isi Otomatis dari Jadwal
+              </button>
+            </div>
+
+            <form id="score-form" novalidate>
+              <!-- Mode Input -->
+              <div class="control-grid">
+                <div class="field-group">
+                  <label for="calc-mode">Mode Evaluasi</label>
+                  <select id="calc-mode" class="input-control">
+                    <option value="bundle">Paket Resmi XAUUSD (9 Paket)</option>
+                    <option value="simultaneous">Rilis Serentak [SERENTAK] (2 Paket)</option>
+                    <option value="single">Indikator Tunggal Bebas (19 Indikator)</option>
+                  </select>
+                </div>
+
+                <div class="field-group" id="group-bundle-1">
+                  <label for="select-bundle-1" id="label-bundle-1">Pilih Paket Berita</label>
+                  <select id="select-bundle-1" class="input-control"></select>
+                </div>
+
+                <div class="field-group" id="group-bundle-2" hidden>
+                  <label for="select-bundle-2">Paket Serentak ke-2</label>
+                  <select id="select-bundle-2" class="input-control"></select>
+                </div>
+
+                <div class="field-group" id="group-single-indicator" hidden>
+                  <label for="select-single-indicator">Pilih 1 Indikator Bebas</label>
+                  <select id="select-single-indicator" class="input-control"></select>
+                </div>
+              </div>
+
+              <!-- Regime, Pengali Makro, & Dry Run -->
+              <div class="control-grid regime-row">
+                <div class="field-group field-wide">
+                  <label for="select-regime">Regime Pasar Aktif</label>
+                  <select id="select-regime" class="input-control"></select>
+                  <p id="regime-note-preview" class="field-hint"></p>
+                </div>
+
+                <div class="field-group">
+                  <label for="input-multiplier">Pengali Makro (0.5 – 2.0)</label>
+                  <input type="text" id="input-multiplier" class="input-control mono" value="1.0" inputmode="decimal" autocomplete="off">
+                  <p id="multiplier-guardrail-msg" class="field-warning" hidden></p>
+                </div>
+              </div>
+
+              <div class="toggles-row">
+                <label class="checkbox-label">
+                  <input type="checkbox" id="chk-dry-run">
+                  <span>Mode Latihan (Dry-Run) <small>— Blokir kirim Telegram &amp; simpan jurnal</small></span>
+                </label>
+
+                <label class="checkbox-label" id="wrap-force-multiplier" hidden>
+                  <input type="checkbox" id="chk-force-multiplier">
+                  <span>Paksa Pengali &gt; 1.00x pada Regime Defensif</span>
+                </label>
+              </div>
+
+              <!-- Kontainer Input Komponen Dinamis -->
+              <div id="bundle-inputs-container" class="bundle-inputs-stack"></div>
+
+              <div class="form-actions">
+                <button type="submit" id="btn-calculate" class="btn btn-primary">
+                  Hitung Sinyal XAUUSD
+                </button>
+                <button type="button" id="btn-reset-form" class="btn btn-ghost">
+                  Reset Input
+                </button>
+                <button type="button" id="btn-test-telegram" class="btn btn-ghost">
+                  Tes Koneksi Telegram
+                </button>
+              </div>
+            </form>
+          </div>
+
+          <!-- Kolom Kanan: Panel Hasil Sinyal -->
+          <div class="card result-card">
+            <div class="card-header">
+              <div>
+                <h2 class="card-title">Hasil Sinyal &amp; Keputusan XAUUSD</h2>
+                <p class="card-desc">Konvensi: <strong>(+)</strong> = USD Kuat / Bearish XAUUSD &bull; <strong>(-)</strong> = USD Lemah / Bullish XAUUSD.</p>
+              </div>
+            </div>
+
+            <div id="result-empty" class="empty-state">
+              <p class="empty-title">Siap Menghitung Sinyal</p>
+              <p class="empty-desc">Pilih paket berita, klik <strong>Isi Otomatis dari Jadwal</strong> atau ketik angka Forecast &amp; Aktual, lalu tekan <strong>Hitung Sinyal XAUUSD</strong>.</p>
+            </div>
+
+            <div id="result-content" hidden>
+              <!-- Banner Lintas-Paket [SERENTAK] -->
+              <div id="cross-bundle-panel" class="signal-banner" hidden></div>
+
+              <!-- Daftar Kartu Hasil Per Paket -->
+              <div id="scored-results-list" class="scored-results-list"></div>
+
+              <!-- Checklist Pra-Eksekusi Interaktif (4 Poin) -->
+              <div class="checklist-box">
+                <div class="checklist-header">
+                  <h3>Checklist Pra-Eksekusi (Wajib Cek Sebelum Entry)</h3>
+                  <span id="checklist-progress" class="pill pill-muted">0 / 4 Selesai</span>
+                </div>
+                <div id="checklist-items" class="checklist-items"></div>
+              </div>
+
+              <!-- Aksi Pasca-Hitung -->
+              <div class="result-actions">
+                <button type="button" id="btn-save-journal" class="btn btn-secondary">
+                  Simpan ke Jurnal Kalibrasi
+                </button>
+                <button type="button" id="btn-send-telegram" class="btn btn-primary">
+                  Kirim ke Telegram
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ================================================================ -->
+      <!-- TAB 2: JADWAL BERITA USD (XAUUSD)                                -->
+      <!-- ================================================================ -->
+      <section id="panel-usd-schedule" role="tabpanel" aria-labelledby="tab-usd-schedule" class="tabpanel" hidden>
+        <div class="panel-inner">
+          <div class="card">
+            <div class="card-header">
+              <div>
+                <h2 class="card-title">Jadwal Berita Ekonomi USD — Filter XAUUSD</h2>
+                <p id="usd-schedule-meta" class="card-desc">Memuat jadwal terfilter Tier-1 &amp; FOMC/Fed...</p>
+              </div>
+              <div class="toolbar">
+                <label class="checkbox-label">
+                  <input type="checkbox" id="chk-show-all-usd">
+                  <span>Tampilkan Semua Berita (termasuk Minyak/Gas)</span>
+                </label>
+                <button type="button" id="btn-refresh-usd" class="btn btn-secondary">
+                  Segarkan Jadwal
+                </button>
+              </div>
+            </div>
+
+            <div id="usd-warnings-box" class="inline-alerts" hidden></div>
+            <div id="usd-concurrent-box" class="inline-alerts" hidden></div>
+
+            <div tabindex="0" role="region" aria-labelledby="usd-table-caption" class="table-wrapper">
+              <table class="data-table">
+                <caption id="usd-table-caption" class="sr-only">Jadwal Berita Ekonomi USD Terfilter XAUUSD</caption>
+                <thead>
+                  <tr>
+                    <th scope="col">Waktu (WIB / ET)</th>
+                    <th scope="col">Berita USD</th>
+                    <th scope="col">Dampak XAU</th>
+                    <th scope="col" class="num">Aktual</th>
+                    <th scope="col" class="num">Fcst / Prev</th>
+                    <th scope="col">Paket</th>
+                    <th scope="col">Aksi</th>
+                  </tr>
+                </thead>
+                <tbody id="usd-schedule-tbody">
+                  <tr><td colspan="7" class="table-placeholder">Memuat jadwal berita USD...</td></tr>
+                </tbody>
+              </table>
+            </div>
+
+            <p id="usd-schedule-footer" class="table-footnote"></p>
+          </div>
+        </div>
+      </section>
+
+      <!-- ================================================================ -->
+      <!-- TAB 3: RADAR BERITA NON-USD (READ-ONLY)                          -->
+      <!-- ================================================================ -->
+      <section id="panel-nonusd-radar" role="tabpanel" aria-labelledby="tab-nonusd-radar" class="tabpanel" hidden>
+        <div class="panel-inner">
+          <div class="card">
+            <div class="card-header">
+              <div>
+                <h2 class="card-title">Radar Berita Non-USD (Pemantauan Volatilitas)</h2>
+                <p id="radar-meta" class="card-desc">Memuat jadwal berita EUR, GBP, JPY, CNY, AUD, CAD, CHF...</p>
+              </div>
+              <div class="toolbar">
+                <label class="checkbox-label">
+                  <input type="checkbox" id="chk-radar-medium">
+                  <span>Sertakan Dampak Sedang</span>
+                </label>
+                <button type="button" id="btn-refresh-radar" class="btn btn-secondary">
+                  Segarkan Radar
+                </button>
+              </div>
+            </div>
+
+            <div class="info-notice">
+              <strong>Mode Pemantauan (Read-Only):</strong> Radar ini menampilkan berita berdampak tinggi mata uang Non-USD beserta pair terdampak dan efek tidak langsungnya ke XAUUSD. Mesin Z-Score hanya digunakan untuk data ekonomi AS &rarr; XAUUSD.
+            </div>
+
+            <!-- Filter Pill Mata Uang -->
+            <div id="radar-currency-pills" class="pill-bar" role="group" aria-label="Filter Mata Uang Non-USD"></div>
+
+            <div id="radar-warnings-box" class="inline-alerts" hidden></div>
+
+            <div tabindex="0" role="region" aria-labelledby="radar-table-caption" class="table-wrapper">
+              <table class="data-table">
+                <caption id="radar-table-caption" class="sr-only">Radar Berita Ekonomi Non-USD</caption>
+                <thead>
+                  <tr>
+                    <th scope="col">Waktu (WIB / ET)</th>
+                    <th scope="col">Mata Uang</th>
+                    <th scope="col">Berita</th>
+                    <th scope="col">Dampak</th>
+                    <th scope="col" class="num">Akt / Fcst / Prev</th>
+                    <th scope="col">Pair Terdampak</th>
+                    <th scope="col">Efek ke XAUUSD</th>
+                  </tr>
+                </thead>
+                <tbody id="radar-tbody">
+                  <tr><td colspan="7" class="table-placeholder">Memuat Radar Berita Non-USD...</td></tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ================================================================ -->
+      <!-- TAB 4: JURNAL KALIBRASI (19 KOLOM)                               -->
+      <!-- ================================================================ -->
+      <section id="panel-journal" role="tabpanel" aria-labelledby="tab-journal" class="tabpanel" hidden>
+        <div class="panel-inner">
+          <div class="card">
+            <div class="card-header">
+              <div>
+                <h2 class="card-title">Jurnal Kalibrasi Pasca-Berita (19 Kolom)</h2>
+                <p class="card-desc">Tersimpan otomatis di browser (<code>localStorage</code>). Isi 5 kolom evaluasi pasca-berita langsung di tabel lalu ekspor ke <code>news_journal.csv</code> (<code>utf-8-sig</code>).</p>
+              </div>
+              <div class="toolbar">
+                <button type="button" id="btn-export-csv" class="btn btn-primary">
+                  Ekspor CSV (utf-8-sig)
+                </button>
+                <label class="btn btn-secondary file-btn">
+                  Impor CSV
+                  <input type="file" id="input-import-csv" accept=".csv,text/csv" hidden>
+                </label>
+                <button type="button" id="btn-clear-journal" class="btn btn-danger-outline">
+                  Hapus Semua
+                </button>
+              </div>
+            </div>
+
+            <div id="journal-stats" class="stats-row"></div>
+
+            <div tabindex="0" role="region" aria-labelledby="journal-table-caption" class="table-wrapper journal-wrapper">
+              <table class="data-table journal-table">
+                <caption id="journal-table-caption" class="sr-only">Jurnal Kalibrasi 19 Kolom</caption>
+                <thead>
+                  <tr>
+                    <th scope="col">Waktu (WIB)</th>
+                    <th scope="col">Paket &amp; Regime</th>
+                    <th scope="col" class="num">Skor Akhir</th>
+                    <th scope="col">Sinyal &amp; Kekuatan</th>
+                    <th scope="col">XAU 1m</th>
+                    <th scope="col">XAU 5m</th>
+                    <th scope="col">XAU 15m</th>
+                    <th scope="col">Max Spread</th>
+                    <th scope="col">Catatan Eksekusi</th>
+                    <th scope="col">Hapus</th>
+                  </tr>
+                </thead>
+                <tbody id="journal-tbody">
+                  <tr><td colspan="10" class="table-placeholder">Belum ada catatan jurnal. Hitung sinyal lalu klik Simpan ke Jurnal Kalibrasi.</td></tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- ================================================================== -->
+  <!-- NATIVE MODAL DIALOGS (<dialog> sesuai Modern Web Guidance)         -->
+  <!-- ================================================================== -->
+
+  <!-- Modal 1: Pengaman Typo / Konfirmasi Batas Wajar -->
+  <dialog id="dialog-plausibility" class="modal-dialog" aria-labelledby="plaus-dialog-title" closedby="closerequest">
+    <h1 id="plaus-dialog-title" class="dialog-title">Pengaman Input: Nilai di Luar Batas Wajar</h1>
+    <p class="dialog-desc">Sistem mendeteksi angka di luar rentang historis wajar. Pastikan tidak ada salah ketik (fat-finger) sebelum melanjutkan:</p>
+    <ul id="plaus-alerts-list" class="dialog-list"></ul>
+    <form method="dialog" class="dialog-actions">
+      <button type="submit" value="cancel" class="btn btn-secondary" autofocus>Batal &amp; Periksa Ulang</button>
+      <button type="submit" value="confirm" class="btn btn-warning">Tetap Hitung Nilai Ini</button>
+    </form>
+  </dialog>
+
+  <!-- Modal 2: PIN Akses Pengiriman Telegram -->
+  <dialog id="dialog-pin" class="modal-dialog" aria-labelledby="pin-dialog-title" closedby="any">
+    <h1 id="pin-dialog-title" class="dialog-title">Verifikasi PIN Akses Telegram</h1>
+    <p class="dialog-desc">Server mengaktifkan proteksi <code>APP_ACCESS_PIN</code> agar pengunjung publik tidak dapat mengirim spam ke Bot Telegram Anda.</p>
+    <form method="dialog" id="pin-dialog-form">
+      <div class="field-group">
+        <label for="input-access-pin">Masukkan PIN Akses</label>
+        <input type="password" id="input-access-pin" class="input-control mono" autocomplete="current-password" required autofocus>
+      </div>
+      <div class="dialog-actions">
+        <button type="submit" value="cancel" class="btn btn-ghost" formnovalidate>Batal</button>
+        <button type="submit" value="submit" class="btn btn-primary">Verifikasi &amp; Kirim</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- Modal 3: Konfirmasi Hapus Semua Jurnal -->
+  <dialog id="dialog-clear-journal" class="modal-dialog" aria-labelledby="clear-dialog-title" closedby="any">
+    <h1 id="clear-dialog-title" class="dialog-title">Hapus Semua Catatan Jurnal?</h1>
+    <p class="dialog-desc">Seluruh baris jurnal yang tersimpan di browser ini akan dihapus permanen. Pastikan Anda sudah mengekspor <code>news_journal.csv</code> terlebih dahulu.</p>
+    <form method="dialog" class="dialog-actions">
+      <button type="submit" value="cancel" class="btn btn-secondary" autofocus>Batal</button>
+      <button type="submit" value="delete" class="btn btn-danger">Ya, Hapus Semua</button>
+    </form>
+  </dialog>
+
+  <script src="/app.js" defer></script>
+</body>
+</html>

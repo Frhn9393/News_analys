@@ -405,7 +405,12 @@ def sanitize_secrets(text: str, secrets: Optional[Sequence[str]] = None) -> str:
             if secret and len(secret.strip()) >= 4:
                 sanitized = sanitized.replace(secret.strip(), "[REDACTED]")
 
-    for env_key in ("TELEGRAM_BOT_TOKEN", "FINNHUB_API_KEY", "TRADINGECONOMICS_API_KEY"):
+    for env_key in (
+        "TELEGRAM_BOT_TOKEN",
+        "FINNHUB_API_KEY",
+        "TRADINGECONOMICS_API_KEY",
+        "APP_ACCESS_PIN",
+    ):
         env_val = os.getenv(env_key, "").strip()
         if env_val and len(env_val) >= 4:
             sanitized = sanitized.replace(env_val, "[REDACTED]")

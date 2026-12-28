@@ -8,29 +8,43 @@ Dapat dijalankan melalui:
 from __future__ import annotations
 
 import csv
+import io
 import json
+import os
 import sys
 import tempfile
 from datetime import datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 import requests
+from fastapi.testclient import TestClient
 from rich.console import Console
 from rich.rule import Rule
 
-from config import RELEASE_BUNDLES, resolve_bundle, validate_macro_multiplier
+from api.index import app as fastapi_app
+from config import (
+    INDICATORS,
+    NON_USD_RADAR_CURRENCIES,
+    RELEASE_BUNDLES,
+    load_settings,
+    resolve_bundle,
+    validate_macro_multiplier,
+)
 from data_fetcher import (
     BiquoteProvider,
     ForexFactoryProvider,
     ProcessedEventStore,
     classify_xau_event,
+    clear_memory_cache,
     detect_thin_liquidity_from_holidays,
     enrich_schedule_with_forexfactory,
     extract_prefill_for_bundle,
+    fetch_non_usd_radar,
     map_event_title_to_indicator,
+    parse_non_usd_radar_events,
     poll_for_bundle_release,
     should_bypass_schedule_cache,
 )
@@ -1244,10 +1258,322 @@ def test_cross_bundle_conflict_detection_for_concurrent_releases() -> None:
 
 
 # ==============================================================================
+# 13. Pengujian Phase 2 & 3: Radar Non-USD, FastAPI Endpoints, PIN & Vercel /tmp
+# ==============================================================================
+def test_non_usd_radar_currency_mapping_and_filters() -> None:
+    """Test 9: Pemetaan pair & efek XAUUSD untuk 7 mata uang Non-USD + filter dampak."""
+    expected_currencies = {"EUR", "GBP", "JPY", "CNY", "AUD", "CAD", "CHF"}
+    assert set(NON_USD_RADAR_CURRENCIES.keys()) == expected_currencies
+    assert "EURUSD" in NON_USD_RADAR_CURRENCIES["EUR"].affected_pairs
+    assert "57,6%" in NON_USD_RADAR_CURRENCIES["EUR"].xauusd_indirect_effect
+    assert "XAUUSD" in NON_USD_RADAR_CURRENCIES["CNY"].affected_pairs
+    assert "GBPUSD" in NON_USD_RADAR_CURRENCIES["GBP"].affected_pairs
+    assert "USDJPY" in NON_USD_RADAR_CURRENCIES["JPY"].affected_pairs
+
+    sample_ff_rows = [
+        {
+            "title": "ECB Interest Rate Decision",
+            "country": "EUR",
+            "date": "2026-12-30T08:15:00-05:00",
+            "impact": "High",
+            "forecast": "2.75%",
+            "previous": "3.00%",
+        },
+        {
+            "title": "German Retail Sales m/m",
+            "country": "EUR",
+            "date": "2026-12-30T02:00:00-05:00",
+            "impact": "Medium",
+            "forecast": "0.4%",
+            "previous": "0.1%",
+        },
+        {
+            "title": "China Manufacturing PMI",
+            "country": "CNY",
+            "date": "2026-12-30T20:30:00-05:00",
+            "impact": "High",
+            "forecast": "50.3",
+            "previous": "50.1",
+        },
+        {
+            "title": "Core CPI m/m",
+            "country": "USD",
+            "date": "2026-12-30T08:30:00-05:00",
+            "impact": "High",
+            "forecast": "0.3%",
+            "previous": "0.3%",
+        },
+        {
+            "title": "Bank Holiday",
+            "country": "JPY",
+            "date": "2026-12-31T00:00:00-05:00",
+            "impact": "Holiday",
+        },
+    ]
+
+    # Default: hanya High & hanya Non-USD (USD & Holiday otomatis tersaring keluar)
+    high_only = parse_non_usd_radar_events(sample_ff_rows, include_medium=False, currency="ALL")
+    assert len(high_only) == 2
+    assert {e.currency for e in high_only} == {"EUR", "CNY"}
+    eur_evt = next(e for e in high_only if e.currency == "EUR")
+    assert eur_evt.impact_label_id == "TINGGI"
+    assert "EURJPY" in eur_evt.affected_pairs
+
+    # Sertakan Medium + filter EUR saja
+    eur_with_med = parse_non_usd_radar_events(sample_ff_rows, include_medium=True, currency="EUR")
+    assert len(eur_with_med) == 2
+    assert {e.impact_label_id for e in eur_with_med} == {"TINGGI", "SEDANG"}
+
+
+def test_fastapi_endpoints_and_pin_enforcement() -> None:
+    """Test 10: Endpoint FastAPI (/health, /bundles, /score, /radar, /export-csv, /notify + PIN)."""
+    client = TestClient(fastapi_app)
+
+    # 1. GET /api/health
+    health_resp = client.get("/api/health", params={"check_schedule": "false"})
+    assert health_resp.status_code == 200
+    health_data = health_resp.json()
+    assert health_data["status"] == "ok"
+    assert "WIB" in health_data["server_time_wib"]
+    assert ("EST" in health_data["server_time_et"]) or ("EDT" in health_data["server_time_et"])
+
+    # 2. GET /api/bundles
+    bundles_resp = client.get("/api/bundles")
+    assert bundles_resp.status_code == 200
+    bundles_data = bundles_resp.json()
+    assert len(bundles_data["bundles"]) == 9
+    assert len(bundles_data["indicators"]) == len(INDICATORS) == 19
+    ind_keys = {i["key"] for i in bundles_data["indicators"]}
+    assert "CORE_PCE_YOY" in ind_keys and "HEADLINE_PCE_YOY" in ind_keys
+    regime_keys = {r["key"] for r in bundles_data["regimes"]}
+    assert "THIN_LIQUIDITY" in regime_keys
+    assert len(bundles_data["journal_columns"]) == 19
+
+    # 3. POST /api/score (format Indonesia 0,3% vs 0,2% -> eksak +0.50 BEARISH)
+    score_resp = client.post(
+        "/api/score",
+        json={
+            "bundle_key": "PPI_BUNDLE",
+            "readings": {
+                "CORE_PPI_MOM": {"actual": "0,3%", "forecast": "0,2%", "old_previous": "0,2%"},
+            },
+            "market_regime": "NORMAL",
+            "macro_multiplier": "1,0",
+            "dry_run": False,
+        },
+    )
+    assert score_resp.status_code == 200
+    score_data = score_resp.json()
+    primary = score_data["primary_result"]
+    assert primary["final_composite"] == "0.5000"
+    assert primary["signal_key"] == "BEARISH"
+    assert primary["magnitude_label"] == "SEDANG"
+    assert set(primary["journal_row"].keys()) == set(JOURNAL_COLUMNS)
+
+    # 4. POST /api/score [SERENTAK] konflik lintas-paket (GDP panas vs Claims lemah)
+    serentak_resp = client.post(
+        "/api/score",
+        json={
+            "bundles": [
+                {
+                    "bundle_key": "GDP_QOQ_RELEASE",
+                    "readings": {"GDP_QOQ": {"actual": "3.3%", "forecast": "3.0%"}},
+                },
+                {
+                    "bundle_key": "INITIAL_JOBLESS_CLAIMS_RELEASE",
+                    "readings": {"INITIAL_JOBLESS_CLAIMS": {"actual": "233K", "forecast": "215K"}},
+                },
+            ],
+            "market_regime": "NORMAL",
+            "macro_multiplier": "1.0",
+        },
+    )
+    assert serentak_resp.status_code == 200
+    serentak_data = serentak_resp.json()
+    assert serentak_data["is_simultaneous"] is True
+    assert serentak_data["cross_bundle"]["has_cross_conflict"] is True
+    assert serentak_data["cross_bundle"]["status"] == "KONFLIK LINTAS-PAKET (TUNGGU 15 MENIT)"
+
+    # 5. POST /api/score pengaman typo batas wajar (422 -> konfirmasi allow_implausible=True)
+    typo_resp = client.post(
+        "/api/score",
+        json={
+            "bundle_key": "CPI_BUNDLE",
+            "readings": {"CORE_CPI_MOM": {"actual": "25%", "forecast": "0.3%"}},
+            "allow_implausible": False,
+        },
+    )
+    assert typo_resp.status_code == 422
+    assert typo_resp.json()["detail"]["code"] == "PLAUSIBILITY_CONFIRMATION_REQUIRED"
+
+    typo_confirmed = client.post(
+        "/api/score",
+        json={
+            "bundle_key": "CPI_BUNDLE",
+            "readings": {"CORE_CPI_MOM": {"actual": "25%", "forecast": "0.3%"}},
+            "allow_implausible": True,
+        },
+    )
+    assert typo_confirmed.status_code == 200
+    assert typo_confirmed.json()["primary_result"]["final_composite"] == "5.0000"
+
+    # 6. GET /api/schedule/radar (gunakan feed mocked agar deterministik tanpa jaringan)
+    mock_radar_rows = [
+        {
+            "title": "BOJ Policy Rate",
+            "country": "JPY",
+            "date": "2026-12-30T03:00:00Z",
+            "impact": "High",
+            "forecast": "0.50%",
+            "previous": "0.25%",
+        }
+    ]
+    with patch.object(
+        ForexFactoryProvider,
+        "fetch_raw_events",
+        return_value=(mock_radar_rows, True, False, datetime(2026, 12, 30, 0, 0, tzinfo=TZ_UTC), ()),
+    ):
+        radar_resp = client.get("/api/schedule/radar", params={"currency": "JPY"})
+        assert radar_resp.status_code == 200
+        radar_json = radar_resp.json()
+        assert len(radar_json["events"]) == 1
+        assert radar_json["events"][0]["currency"] == "JPY"
+        assert "USDJPY" in radar_json["events"][0]["affected_pairs"]
+
+    bad_curr = client.get("/api/schedule/radar", params={"currency": "XYZ"})
+    assert bad_curr.status_code == 400
+
+    # 7. POST /api/journal/export-csv -> utf-8-sig BOM & 19 kolom presisi
+    export_resp = client.post(
+        "/api/journal/export-csv",
+        json={"rows": [primary["journal_row"]]},
+    )
+    assert export_resp.status_code == 200
+    assert export_resp.content.startswith(b"\xef\xbb\xbf")
+    decoded_csv = export_resp.content.decode("utf-8-sig")
+    parsed_rows = list(csv.DictReader(io.StringIO(decoded_csv)))
+    assert len(parsed_rows) == 1
+    assert tuple(parsed_rows[0].keys()) == JOURNAL_COLUMNS
+    assert parsed_rows[0]["Final_Composite"] == "0.5000"
+
+    # 8. POST /api/notify/telegram + penegakan APP_ACCESS_PIN & dry_run
+    notify_payload = {
+        "mode": "score",
+        "bundle_key": "PPI_BUNDLE",
+        "readings": {"CORE_PPI_MOM": {"actual": "0.3%", "forecast": "0.2%"}},
+        "dry_run": True,
+    }
+    with patch.dict(os.environ, {"APP_ACCESS_PIN": "939393"}):
+        no_pin = client.post("/api/notify/telegram", json=notify_payload)
+        assert no_pin.status_code == 401
+
+        wrong_pin = client.post(
+            "/api/notify/telegram",
+            json=notify_payload,
+            headers={"X-Access-Pin": "000000"},
+        )
+        assert wrong_pin.status_code == 401
+
+        valid_dry = client.post(
+            "/api/notify/telegram",
+            json=notify_payload,
+            headers={"X-Access-Pin": "939393"},
+        )
+        assert valid_dry.status_code == 200
+        assert valid_dry.json()["dry_run"] is True
+        assert valid_dry.json()["sent"] is False
+
+        mock_post_resp = MagicMock()
+        mock_post_resp.status_code = 200
+        mock_post_resp.json.return_value = {"ok": True}
+        with patch.dict(
+            os.environ,
+            {
+                "APP_ACCESS_PIN": "939393",
+                "TELEGRAM_BOT_TOKEN": "111222333:TEST_SECRET_TOKEN_XYZ",
+                "TELEGRAM_CHAT_ID": "999888777",
+                "TELEGRAM_ENABLED": "true",
+            },
+        ), patch("requests.Session.post", return_value=mock_post_resp):
+            live_payload = {**notify_payload, "dry_run": False}
+            live_ok = client.post(
+                "/api/notify/telegram",
+                json=live_payload,
+                headers={"X-Access-Pin": "939393"},
+            )
+            assert live_ok.status_code == 200
+            assert live_ok.json()["sent"] is True
+            assert "TEST_SECRET_TOKEN_XYZ" not in json.dumps(live_ok.json())
+
+    # 9. Frontend statis index.html tersaji di /
+    root_resp = client.get("/")
+    assert root_resp.status_code == 200
+    assert "Analisis Berita Ekonomi XAUUSD" in root_resp.text
+
+
+def test_vercel_readonly_filesystem_tmp_cache_and_memory_fallback() -> None:
+    """Test 11: Simulasi VERCEL=1 memetakan cache ke /tmp/xauusd_cache & tahan read-only FS."""
+    clear_memory_cache()
+    with patch.dict(os.environ, {"VERCEL": "1"}):
+        settings = load_settings(base_dir=Path("/nonexistent_readonly_project"))
+        expected_root = Path(tempfile.gettempdir()) / "xauusd_cache"
+        assert settings.is_vercel is True
+        assert settings.cache_dir == expected_root / "cache"
+        assert settings.state_dir == expected_root / "state"
+        assert settings.logs_dir == expected_root / "logs"
+
+        # Simulasikan disk write gagal (OSError: Read-only file system) -> fallback ke in-memory cache
+        sample_ff = [
+            {
+                "title": "BOE Interest Rate Decision",
+                "country": "GBP",
+                "date": "2026-12-30T12:00:00Z",
+                "impact": "High",
+                "forecast": "4.50%",
+                "previous": "4.75%",
+            }
+        ]
+        mock_session = MagicMock()
+        mock_http = MagicMock()
+        mock_http.status_code = 200
+        mock_http.json.return_value = sample_ff
+        mock_session.get.return_value = mock_http
+
+        readonly_cache_path = expected_root / "cache" / "ro_ff_test.json"
+        provider = ForexFactoryProvider(readonly_cache_path, session=mock_session)
+        ref_time = datetime(2026, 12, 30, 10, 0, 0, tzinfo=TZ_UTC)
+
+        with patch("data_fetcher.atomic_write_json", side_effect=OSError("Read-only file system")):
+            radar_first = fetch_non_usd_radar(
+                settings,
+                currency="GBP",
+                force_refresh=True,
+                reference_utc=ref_time,
+                ff_provider=provider,
+            )
+            assert len(radar_first.events) == 1
+            assert radar_first.from_cache is False
+
+            # Panggilan kedua dalam jendela TTL memakai in-memory cache (tanpa hit HTTP ulang)
+            radar_second = fetch_non_usd_radar(
+                settings,
+                currency="GBP",
+                force_refresh=False,
+                reference_utc=ref_time + timedelta(minutes=5),
+                ff_provider=provider,
+            )
+            assert len(radar_second.events) == 1
+            assert radar_second.from_cache is True
+            assert mock_session.get.call_count == 1
+
+    clear_memory_cache()
+
+
+# ==============================================================================
 # Runner Simulasi Visual Interaktif (`python test_simulation.py`)
 # ==============================================================================
 def run_visual_simulation() -> int:
-    """Jalankan seluruh 15 suite verifikasi dan tampilkan contoh dashboard Bahasa Indonesia."""
+    """Jalankan seluruh 25 suite verifikasi dan tampilkan contoh dashboard Bahasa Indonesia."""
     console = Console()
     console.print(Rule("[bold cyan]Sistem Analisis Berita XAUUSD — Verifikasi & Simulasi[/bold cyan]"))
 
@@ -1273,12 +1599,15 @@ def run_visual_simulation() -> int:
     test_cpi_recalibration_pce_yoy_and_defensive_multiplier_guardrail()
     test_thin_liquidity_regime_and_bank_holiday_auto_detection()
     test_cross_bundle_conflict_detection_for_concurrent_releases()
+    test_non_usd_radar_currency_mapping_and_filters()
+    test_fastapi_endpoints_and_pin_enforcement()
+    test_vercel_readonly_filesystem_tmp_cache_and_memory_fallback()
 
     ppi_bull, ppi_bear, ppi_conflict = _evaluate_ppi_scenarios()
     nfp_conflict, nfp_soft_div, _ = _evaluate_nfp_conflict_scenarios()
     geo_pos, geo_neg = _evaluate_regime_asymmetry_scenarios()
 
-    console.print("[bold green]SELURUH 22 SUITE VERIFIKASI LOLOS TANPA ERROR.[/bold green]\n")
+    console.print("[bold green]SELURUH 25 SUITE VERIFIKASI LOLOS TANPA ERROR.[/bold green]\n")
 
     showcase = [
         ("Skenario 1A: PPI AS — Bullish XAUUSD (BUY)", ppi_bull),
