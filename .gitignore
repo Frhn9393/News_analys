@@ -1,0 +1,10 @@
+# Runtime directories and secrets
+.env
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+cache/
+state/
+logs/
+news_journal.csv

@@ -1,0 +1,1300 @@
+"""Suite verifikasi & simulasi visual lengkap untuk Sistem Analisis Berita XAUUSD.
+
+Dapat dijalankan melalui:
+  - pytest -v test_simulation.py
+  - python test_simulation.py
+"""
+
+from __future__ import annotations
+
+import csv
+import json
+import sys
+import tempfile
+from datetime import datetime, timedelta
+from decimal import Decimal
+from pathlib import Path
+from typing import Any
+from unittest.mock import MagicMock
+
+import requests
+from rich.console import Console
+from rich.rule import Rule
+
+from config import RELEASE_BUNDLES, resolve_bundle, validate_macro_multiplier
+from data_fetcher import (
+    BiquoteProvider,
+    ForexFactoryProvider,
+    ProcessedEventStore,
+    classify_xau_event,
+    detect_thin_liquidity_from_holidays,
+    enrich_schedule_with_forexfactory,
+    extract_prefill_for_bundle,
+    map_event_title_to_indicator,
+    poll_for_bundle_release,
+    should_bypass_schedule_cache,
+)
+from logger import JOURNAL_COLUMNS, JournalLogger
+from models import (
+    CrossBundleStatus,
+    EventCategory,
+    IndicatorReading,
+    MagnitudeTier,
+    MarketRegime,
+    RunMode,
+    SignalBias,
+    UnitType,
+)
+from notifier import (
+    TelegramNotifier,
+    build_cross_bundle_telegram_html,
+    build_telegram_html,
+    render_terminal_dashboard,
+)
+from scoring_engine import (
+    ScoringValidationError,
+    evaluate_cross_bundle_conflict,
+    evaluate_release,
+)
+from utils import (
+    TZ_ET,
+    TZ_UTC,
+    check_plausibility,
+    et_to_wib,
+    format_et,
+    format_indicator_value,
+    format_wib,
+    parse_economic_value,
+    quantize_decimal,
+    sanitize_secrets,
+)
+
+
+# ==============================================================================
+# 1. Skenario PPI AS (Core Forecast 0.2%, Headline Forecast -0.2%)
+# ==============================================================================
+def _evaluate_ppi_scenarios() -> tuple[Any, Any, Any]:
+    """Evaluasi skenario PPI AS: Bullish, Bearish, dan Konflik/Campuran."""
+    bullish_res = evaluate_release(
+        "PPI_BUNDLE",
+        {
+            "CORE_PPI_MOM": IndicatorReading(
+                "CORE_PPI_MOM",
+                actual=Decimal("0.0"),
+                forecast=Decimal("0.2"),
+                old_previous=Decimal("0.3"),
+                revised_previous=Decimal("0.3"),
+            ),
+            "HEADLINE_PPI_MOM": IndicatorReading(
+                "HEADLINE_PPI_MOM",
+                actual=Decimal("-0.5"),
+                forecast=Decimal("-0.2"),
+            ),
+        },
+        market_regime=MarketRegime.NORMAL,
+        run_mode=RunMode.SIMULATION,
+    )
+    bearish_res = evaluate_release(
+        "PPI_BUNDLE",
+        {
+            "CORE_PPI_MOM": IndicatorReading(
+                "CORE_PPI_MOM",
+                actual=Decimal("0.5"),
+                forecast=Decimal("0.2"),
+                old_previous=Decimal("0.2"),
+                revised_previous=Decimal("0.2"),
+            ),
+            "HEADLINE_PPI_MOM": IndicatorReading(
+                "HEADLINE_PPI_MOM",
+                actual=Decimal("0.2"),
+                forecast=Decimal("-0.2"),
+            ),
+        },
+        market_regime=MarketRegime.NORMAL,
+        run_mode=RunMode.SIMULATION,
+    )
+    conflict_res = evaluate_release(
+        "PPI_BUNDLE",
+        {
+            "CORE_PPI_MOM": IndicatorReading(
+                "CORE_PPI_MOM",
+                actual=Decimal("0.4"),
+                forecast=Decimal("0.2"),
+            ),
+            "HEADLINE_PPI_MOM": IndicatorReading(
+                "HEADLINE_PPI_MOM",
+                actual=Decimal("-0.5"),
+                forecast=Decimal("-0.2"),
+            ),
+        },
+        market_regime=MarketRegime.NORMAL,
+        run_mode=RunMode.SIMULATION,
+    )
+    return bullish_res, bearish_res, conflict_res
+
+
+def test_ppi_scenarios_bullish_bearish_and_conflict() -> None:
+    """Verifikasi output Bullish, Bearish, dan Konflik untuk paket PPI AS."""
+    bullish_res, bearish_res, conflict_res = _evaluate_ppi_scenarios()
+
+    assert bullish_res.primary_composite == Decimal("-1.06")
+    assert bullish_res.final_composite == Decimal("-1.06")
+    assert bullish_res.magnitude == MagnitudeTier.MODERATE
+    assert bullish_res.signal_bias == SignalBias.BULLISH
+    assert not bullish_res.has_hard_conflict
+
+    assert bearish_res.primary_composite == Decimal("1.53")
+    assert bearish_res.final_composite == Decimal("1.53")
+    assert bearish_res.magnitude == MagnitudeTier.STRONG
+    assert bearish_res.signal_bias == SignalBias.BEARISH
+    assert not bearish_res.has_hard_conflict
+
+    assert conflict_res.has_hard_conflict is True
+    assert conflict_res.signal_bias == SignalBias.CONFLICT
+    assert len(conflict_res.conflict_reasons) == 1
+
+
+# ==============================================================================
+# 2. Uji Presisi Batas IEEE-754 (Decimal Eksak)
+# ==============================================================================
+def test_exact_decimal_ieee754_boundary() -> None:
+    """(0.3% - 0.2%) / 0.2% WAJIB persis Decimal('0.50') dan memicu BEARISH."""
+    assert (0.3 - 0.2) / 0.2 < 0.5
+
+    actual_parsed = parse_economic_value("0.3%", UnitType.PERCENT)
+    forecast_parsed = parse_economic_value("0.2%", UnitType.PERCENT)
+    assert actual_parsed is not None and forecast_parsed is not None
+
+    res = evaluate_release(
+        "PPI_BUNDLE",
+        {
+            "CORE_PPI_MOM": IndicatorReading(
+                "CORE_PPI_MOM",
+                actual=actual_parsed.value,
+                forecast=forecast_parsed.value,
+            )
+        },
+        market_regime=MarketRegime.NORMAL,
+        run_mode=RunMode.SIMULATION,
+    )
+    core_comp = next(c for c in res.components if c.indicator_key == "CORE_PPI_MOM")
+    assert core_comp.z_score == Decimal("0.50")
+    assert quantize_decimal(core_comp.z_score, 2) == Decimal("0.50")
+    assert str(quantize_decimal(res.final_composite, 2)) == "0.50"
+    assert res.final_composite == Decimal("0.50")
+    assert res.magnitude == MagnitudeTier.MODERATE
+    assert res.signal_bias == SignalBias.BEARISH
+
+
+# ==============================================================================
+# 3. Uji Keamanan Nilai Nol (0.0% & -0.0%)
+# ==============================================================================
+def test_zero_value_safety() -> None:
+    """Nilai 0.0% (dan -0.0%) valid sebagai data rilis, tidak pernah dianggap hilang."""
+    parsed_zero = parse_economic_value("0.0%", UnitType.PERCENT)
+    assert parsed_zero is not None
+    assert parsed_zero.value == Decimal("0")
+
+    # Pastikan -0.0% tidak pernah tampil sebagai '-0.0%'
+    parsed_neg_zero = parse_economic_value("-0,0%", UnitType.PERCENT)
+    assert parsed_neg_zero is not None
+    assert format_indicator_value(parsed_neg_zero.value, UnitType.PERCENT) == "0.0%"
+
+    res_vs_positive = evaluate_release(
+        "PPI_BUNDLE",
+        {
+            "CORE_PPI_MOM": IndicatorReading(
+                "CORE_PPI_MOM",
+                actual=parsed_zero.value,
+                forecast=Decimal("0.2"),
+            )
+        },
+        market_regime=MarketRegime.NORMAL,
+    )
+    core_comp = next(c for c in res_vs_positive.components if c.indicator_key == "CORE_PPI_MOM")
+    assert core_comp.is_active is True
+    assert core_comp.actual == Decimal("0")
+    assert core_comp.z_score == Decimal("-1.0")
+    assert res_vs_positive.signal_bias == SignalBias.BULLISH
+
+    res_zero_zero = evaluate_release(
+        "PPI_BUNDLE",
+        {
+            "CORE_PPI_MOM": IndicatorReading(
+                "CORE_PPI_MOM",
+                actual=Decimal("0.0"),
+                forecast=Decimal("0.0"),
+            )
+        },
+        market_regime=MarketRegime.NORMAL,
+    )
+    assert res_zero_zero.final_composite == Decimal("0")
+    assert res_zero_zero.signal_bias == SignalBias.NO_TRADE
+
+
+# ==============================================================================
+# 4. Uji Polaritas Terbalik (Unemployment Rate & Initial Jobless Claims)
+# ==============================================================================
+def test_inverse_polarity_indicators() -> None:
+    """Kenaikan Unemployment Rate dan Jobless Claims WAJIB menjadi Bullish XAUUSD."""
+    unemp_res = evaluate_release(
+        "UNEMPLOYMENT_RATE",
+        {
+            "UNEMPLOYMENT_RATE": IndicatorReading(
+                "UNEMPLOYMENT_RATE",
+                actual=Decimal("4.3"),
+                forecast=Decimal("4.1"),
+            )
+        },
+        market_regime=MarketRegime.NORMAL,
+    )
+    assert unemp_res.final_composite == Decimal("-2.0")
+    assert unemp_res.magnitude == MagnitudeTier.EXTREME
+    assert unemp_res.signal_bias == SignalBias.BULLISH
+
+    claims_res = evaluate_release(
+        "INITIAL_JOBLESS_CLAIMS_RELEASE",
+        {
+            "INITIAL_JOBLESS_CLAIMS": IndicatorReading(
+                "INITIAL_JOBLESS_CLAIMS",
+                actual=Decimal("245"),
+                forecast=Decimal("215"),
+            )
+        },
+        market_regime=MarketRegime.NORMAL,
+    )
+    assert claims_res.final_composite == Decimal("-2.5")
+    assert claims_res.magnitude == MagnitudeTier.EXTREME
+    assert claims_res.signal_bias == SignalBias.BULLISH
+
+
+# ==============================================================================
+# 5. Uji Filter Konflik Dua Tingkat (NFP)
+# ==============================================================================
+def _evaluate_nfp_conflict_scenarios() -> tuple[Any, Any, Any]:
+    """Evaluasi konflik keras, divergensi minor lunak, dan konflik minor ekstrem NFP."""
+    hard_conflict = evaluate_release(
+        "NFP_BUNDLE",
+        {
+            "NFP": IndicatorReading("NFP", actual=Decimal("250"), forecast=Decimal("180")),
+            "UNEMPLOYMENT_RATE": IndicatorReading(
+                "UNEMPLOYMENT_RATE", actual=Decimal("4.3"), forecast=Decimal("4.1")
+            ),
+            "AVG_HOURLY_EARNINGS_MOM": IndicatorReading(
+                "AVG_HOURLY_EARNINGS_MOM", actual=Decimal("0.3"), forecast=Decimal("0.3")
+            ),
+        },
+        market_regime=MarketRegime.NORMAL,
+        run_mode=RunMode.SIMULATION,
+    )
+    soft_div = evaluate_release(
+        "NFP_BUNDLE",
+        {
+            "NFP": IndicatorReading("NFP", actual=Decimal("250"), forecast=Decimal("180")),
+            "UNEMPLOYMENT_RATE": IndicatorReading(
+                "UNEMPLOYMENT_RATE", actual=Decimal("3.9"), forecast=Decimal("4.1")
+            ),
+            "AVG_HOURLY_EARNINGS_MOM": IndicatorReading(
+                "AVG_HOURLY_EARNINGS_MOM", actual=Decimal("0.2"), forecast=Decimal("0.3")
+            ),
+        },
+        market_regime=MarketRegime.NORMAL,
+        run_mode=RunMode.SIMULATION,
+    )
+    minor_extreme = evaluate_release(
+        "NFP_BUNDLE",
+        {
+            "NFP": IndicatorReading("NFP", actual=Decimal("250"), forecast=Decimal("180")),
+            "UNEMPLOYMENT_RATE": IndicatorReading(
+                "UNEMPLOYMENT_RATE", actual=Decimal("3.9"), forecast=Decimal("4.1")
+            ),
+            "AVG_HOURLY_EARNINGS_MOM": IndicatorReading(
+                "AVG_HOURLY_EARNINGS_MOM", actual=Decimal("0.1"), forecast=Decimal("0.3")
+            ),
+        },
+        market_regime=MarketRegime.NORMAL,
+    )
+    return hard_conflict, soft_div, minor_extreme
+
+
+def test_nfp_two_tier_conflict_filter() -> None:
+    """Verifikasi konflik utama-vs-utama, divergensi minor lunak, dan konflik minor ekstrem."""
+    hard_conflict, soft_div, minor_extreme = _evaluate_nfp_conflict_scenarios()
+
+    assert hard_conflict.has_hard_conflict is True
+    assert hard_conflict.signal_bias == SignalBias.CONFLICT
+
+    assert soft_div.has_hard_conflict is False
+    assert soft_div.signal_bias == SignalBias.BEARISH
+    assert any("PERINGATAN: DIVERGENSI KOMPONEN MINOR" in w for w in soft_div.warnings)
+
+    assert minor_extreme.has_hard_conflict is True
+    assert minor_extreme.signal_bias == SignalBias.CONFLICT
+
+
+# ==============================================================================
+# 6. Uji Revisi Aditif & Peringatan Revisi Berlawanan Arah
+# ==============================================================================
+def test_additive_revision_and_opposing_warning() -> None:
+    """Revisi tetap tidak mendilusi skor; revisi -2.0sigma berlawanan meredam skor + beri peringatan."""
+    clean_res = evaluate_release(
+        "PPI_BUNDLE",
+        {
+            "CORE_PPI_MOM": IndicatorReading(
+                "CORE_PPI_MOM",
+                actual=Decimal("0.5"),
+                forecast=Decimal("0.2"),
+                old_previous=Decimal("0.4"),
+                revised_previous=Decimal("0.4"),
+            )
+        },
+        market_regime=MarketRegime.NORMAL,
+    )
+    assert clean_res.primary_composite == Decimal("1.5")
+    assert clean_res.revision_contribution == Decimal("0.00")
+    assert clean_res.raw_composite == Decimal("1.5")
+    assert not any("REVISI BESAR BERLAWANAN ARAH" in w for w in clean_res.warnings)
+
+    revised_res = evaluate_release(
+        "PPI_BUNDLE",
+        {
+            "CORE_PPI_MOM": IndicatorReading(
+                "CORE_PPI_MOM",
+                actual=Decimal("0.5"),
+                forecast=Decimal("0.2"),
+                old_previous=Decimal("0.4"),
+                revised_previous=Decimal("0.0"),
+            )
+        },
+        market_regime=MarketRegime.NORMAL,
+    )
+    assert revised_res.revision_z_score == Decimal("-2.0")
+    assert revised_res.revision_contribution == Decimal("-0.30")
+    assert revised_res.raw_composite == Decimal("1.20")
+    assert revised_res.final_composite == Decimal("1.20")
+    assert revised_res.signal_bias == SignalBias.BEARISH
+    assert any("PERINGATAN: REVISI BESAR BERLAWANAN ARAH" in w for w in revised_res.warnings)
+
+
+# ==============================================================================
+# 7. Uji Asimetri Regime (GEOPOLITICAL_RISK)
+# ==============================================================================
+def _evaluate_regime_asymmetry_scenarios() -> tuple[Any, Any]:
+    """Evaluasi skor +0.65 dan -0.65 pada regime GEOPOLITICAL_RISK."""
+    pos_res = evaluate_release(
+        "PPI_BUNDLE",
+        {
+            "CORE_PPI_MOM": IndicatorReading(
+                "CORE_PPI_MOM", actual=Decimal("0.33"), forecast=Decimal("0.20")
+            )
+        },
+        market_regime=MarketRegime.GEOPOLITICAL_RISK,
+        run_mode=RunMode.SIMULATION,
+    )
+    neg_res = evaluate_release(
+        "PPI_BUNDLE",
+        {
+            "CORE_PPI_MOM": IndicatorReading(
+                "CORE_PPI_MOM", actual=Decimal("0.07"), forecast=Decimal("0.20")
+            )
+        },
+        market_regime=MarketRegime.GEOPOLITICAL_RISK,
+        run_mode=RunMode.SIMULATION,
+    )
+    return pos_res, neg_res
+
+
+def test_regime_asymmetry_geopolitical_risk() -> None:
+    """Pada GEOPOLITICAL_RISK, +0.65 -> TIDAK ENTRY sedangkan -0.65 -> BULLISH VALID."""
+    pos_res, neg_res = _evaluate_regime_asymmetry_scenarios()
+    assert pos_res.final_composite == Decimal("0.65")
+    assert pos_res.signal_bias == SignalBias.NO_TRADE
+
+    assert neg_res.final_composite == Decimal("-0.65")
+    assert neg_res.signal_bias == SignalBias.BULLISH
+
+
+# ==============================================================================
+# 8. Uji Parser Lintas-Lokal, Satuan, Pengali Koma ID & Batas Wajar
+# ==============================================================================
+def test_locale_unit_parser_and_plausibility() -> None:
+    """Verifikasi koma desimal, persen negatif, akhiran K/M, ribuan mentah, dan batas wajar."""
+    p1 = parse_economic_value("0,3%", UnitType.PERCENT)
+    assert p1 is not None and p1.value == Decimal("0.3")
+
+    p2 = parse_economic_value("-0.2%", UnitType.PERCENT)
+    assert p2 is not None and p2.value == Decimal("-0.2")
+
+    p3 = parse_economic_value("-0,2%", UnitType.PERCENT)
+    assert p3 is not None and p3.value == Decimal("-0.2")
+
+    p4 = parse_economic_value("250K", UnitType.THOUSANDS)
+    assert p4 is not None and p4.value == Decimal("250")
+
+    p5 = parse_economic_value("250,000", UnitType.THOUSANDS)
+    assert p5 is not None and p5.value == Decimal("250")
+    assert p5.normalization_note is not None
+    assert "250" in p5.normalization_note
+
+    p6 = parse_economic_value("1.2M", UnitType.THOUSANDS)
+    assert p6 is not None and p6.value == Decimal("1200.0")
+    assert p6.normalization_note is not None
+
+    # Pengali makro mendukung koma desimal gaya Indonesia ("1,5") & alias paket pendek ("ppi")
+    mult_id, mult_warn = validate_macro_multiplier("1,5", clamp=False)
+    assert mult_id == Decimal("1.5") and mult_warn is None
+    assert resolve_bundle("ppi").key == "PPI_BUNDLE"
+    assert resolve_bundle("retail").key == "RETAIL_SALES_BUNDLE"
+
+    ok_check = check_plausibility("CORE_CPI_MOM", Decimal("0.3"))
+    assert ok_check.is_plausible is True
+
+    bad_cpi = check_plausibility("CORE_CPI_MOM", Decimal("5.5"))
+    assert bad_cpi.is_plausible is False
+    assert bad_cpi.message is not None
+
+    bad_nfp = check_plausibility("NFP", Decimal("2500"))
+    assert bad_nfp.is_plausible is False
+
+
+# ==============================================================================
+# 9. Uji Konversi DST, Escaping HTML Telegram & Sensor Rahasia
+# ==============================================================================
+def test_dst_conversion_html_escaping_and_secret_sanitization() -> None:
+    """Verifikasi EST (+12j) vs EDT (+11j), escape HTML, ok=false, dan sensor token bot."""
+    winter_et = datetime(2026, 1, 15, 8, 30, 0, tzinfo=TZ_ET)
+    winter_wib = et_to_wib(winter_et)
+    assert winter_et.strftime("%Z") == "EST"
+    assert winter_wib.hour == 20 and winter_wib.minute == 30
+    assert "EST" in format_et(winter_et)
+    assert "20:30:00 WIB" in format_wib(winter_et)
+
+    summer_et = datetime(2026, 7, 15, 8, 30, 0, tzinfo=TZ_ET)
+    summer_wib = et_to_wib(summer_et)
+    assert summer_et.strftime("%Z") == "EDT"
+    assert summer_wib.hour == 19 and summer_wib.minute == 30
+    assert "EDT" in format_et(summer_et)
+    assert "19:30:00 WIB" in format_wib(summer_et)
+
+    res = evaluate_release(
+        "ISM_SERVICES_PMI_RELEASE",
+        {
+            "ISM_SERVICES_PMI": IndicatorReading(
+                "ISM_SERVICES_PMI", actual=Decimal("54.5"), forecast=Decimal("51.5")
+            )
+        },
+        extra_warnings=('Tes <script>alert("xss")</script> & DXY > 105',),
+    )
+    html_msg = build_telegram_html(res)
+    assert "<script>" not in html_msg
+    assert "&lt;script&gt;" in html_msg
+    assert "&amp; DXY &gt; 105" in html_msg
+    assert "[ ] Arah DXY Terkonfirmasi" in html_msg
+
+    fake_token = "987654321:AAFakeSecretToken_XYZ123456"
+    mock_session = MagicMock()
+    mock_session.post.side_effect = requests.ConnectionError(
+        f"Gagal menghubungi https://api.telegram.org/bot{fake_token}/sendMessage"
+    )
+    notifier = TelegramNotifier(
+        bot_token=fake_token,
+        chat_id="111222333",
+        enabled=True,
+        session=mock_session,
+    )
+    dispatch_res = notifier.send_scoring_alert(res, dry_run=False)
+    assert dispatch_res.sent is False
+    assert dispatch_res.attempts == 2
+    assert dispatch_res.error is not None
+    assert fake_token not in dispatch_res.error
+    assert "[REDACTED]" in dispatch_res.error
+
+    # Cek penanganan HTTP 200 dengan body {"ok": false}
+    mock_ok_false = MagicMock()
+    resp_ok_false = MagicMock()
+    resp_ok_false.status_code = 200
+    resp_ok_false.json.return_value = {"ok": False, "description": "Bad Request: chat not found"}
+    mock_ok_false.post.return_value = resp_ok_false
+    notifier_2 = TelegramNotifier(fake_token, "999", session=mock_ok_false)
+    res_ok_false = notifier_2.send_scoring_alert(res, dry_run=False)
+    assert res_ok_false.sent is False
+    assert res_ok_false.error is not None and "ok=false" in res_ok_false.error
+
+    raw_err = "GET https://finnhub.io/api/v1/calendar/economic?token=SUPERSECRET999 failed"
+    clean_err = sanitize_secrets(raw_err, ["SUPERSECRET999"])
+    assert "SUPERSECRET999" not in clean_err
+
+
+# ==============================================================================
+# 10. Uji Normalisasi Dinamis Indikator Tunggal (ISM Services PMI)
+# ==============================================================================
+def test_single_indicator_ism_services_pmi() -> None:
+    """ISM Services PMI dievaluasi bersih pada bobot normalisasi persis 1.00."""
+    res = evaluate_release(
+        resolve_bundle("ISM_SERVICES_PMI"),
+        {
+            "ISM_SERVICES_PMI": IndicatorReading(
+                "ISM_SERVICES_PMI",
+                actual=Decimal("54.5"),
+                forecast=Decimal("51.5"),
+                old_previous=Decimal("51.0"),
+                revised_previous=Decimal("51.0"),
+            )
+        },
+        market_regime=MarketRegime.NORMAL,
+    )
+    assert len(res.components) == 1
+    comp = res.components[0]
+    assert comp.normalized_weight == Decimal("1.00")
+    assert comp.z_score == Decimal("2.0")
+    assert res.final_composite == Decimal("2.0")
+    assert res.magnitude == MagnitudeTier.EXTREME
+    assert res.signal_bias == SignalBias.BEARISH
+
+
+# ==============================================================================
+# 11. Uji Proteksi Tambahan (Anomali ±5.00, Dry-Run, Dedup, Cache, Biquote)
+# ==============================================================================
+def test_anomaly_zscore_cap_and_validation() -> None:
+    """Z-score > 5.00 WAJIB dibatasi ±5.00 dengan peringatan anomali."""
+    res = evaluate_release(
+        "CPI_BUNDLE",
+        {
+            "CORE_CPI_MOM": IndicatorReading(
+                "CORE_CPI_MOM", actual=Decimal("1.2"), forecast=Decimal("0.3")
+            )
+        },
+    )
+    core_comp = next(c for c in res.components if c.indicator_key == "CORE_CPI_MOM")
+    assert core_comp.was_capped is True
+    assert core_comp.z_score == Decimal("5.00")
+    assert res.final_composite == Decimal("5.00")
+    assert any("PERINGATAN: ANOMALI Z-SCORE DIBATASI ±5.00 (VERIFIKASI DATA)" in w for w in res.warnings)
+
+    try:
+        evaluate_release(
+            "PPI_BUNDLE",
+            {"CORE_PPI_MOM": IndicatorReading("CORE_PPI_MOM", actual=None, forecast=Decimal("0.2"))},
+        )
+        raise AssertionError("Seharusnya memunculkan ScoringValidationError jika 0 komponen aktif")
+    except ScoringValidationError:
+        assert True
+
+
+def test_dry_run_isolation_and_csv_schema() -> None:
+    """dry_run=True memblokir CSV produksi & Telegram, tapi izinkan CSV kustom terpisah."""
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        tmp_path = Path(tmp_dir)
+        prod_csv = tmp_path / "logs" / "news_journal.csv"
+        custom_csv = tmp_path / "test_output.csv"
+        logger = JournalLogger(prod_csv)
+
+        res = evaluate_release(
+            "ISM_SERVICES_PMI_RELEASE",
+            {"ISM_SERVICES_PMI": IndicatorReading("ISM_SERVICES_PMI", Decimal("53.0"), Decimal("51.5"))},
+        )
+
+        dry_blocked = logger.log_result(res, dry_run=True)
+        assert dry_blocked.written is False
+        assert not prod_csv.exists()
+
+        dry_same_blocked = logger.log_result(res, dry_run=True, custom_path=prod_csv)
+        assert dry_same_blocked.written is False
+        assert not prod_csv.exists()
+
+        dry_custom_ok = logger.log_result(res, dry_run=True, custom_path=custom_csv)
+        assert dry_custom_ok.written is True
+        assert custom_csv.exists()
+        with custom_csv.open("r", encoding="utf-8-sig", newline="") as handle:
+            reader = csv.DictReader(handle)
+            assert tuple(reader.fieldnames or ()) == JOURNAL_COLUMNS
+            rows = list(reader)
+            assert len(rows) == 1
+            assert rows[0]["Signal_Bias"] == SignalBias.BEARISH.value
+
+        mock_session = MagicMock()
+        notifier = TelegramNotifier("123456:Token", "999", session=mock_session)
+        tg = notifier.send_scoring_alert(res, dry_run=True)
+        assert tg.dry_run is True
+        assert tg.sent is False
+        assert mock_session.post.call_count == 0
+
+
+def test_ff_mapping_stale_cache_fallback_and_concurrent_grouping() -> None:
+    """Verifikasi pemetaan judul FF, fallback cache lama saat HTTP 429, dan rilis serentak."""
+    assert map_event_title_to_indicator("Core CPI m/m") == "CORE_CPI_MOM"
+    assert map_event_title_to_indicator("CPI m/m") == "HEADLINE_CPI_MOM"
+    assert map_event_title_to_indicator("Core PPI m/m") == "CORE_PPI_MOM"
+    assert map_event_title_to_indicator("PPI m/m") == "HEADLINE_PPI_MOM"
+    assert map_event_title_to_indicator("Core PCE Price Index m/m") == "CORE_PCE_MOM"
+    assert map_event_title_to_indicator("Non-Farm Employment Change") == "NFP"
+    assert map_event_title_to_indicator("Unemployment Claims") == "INITIAL_JOBLESS_CLAIMS"
+    assert map_event_title_to_indicator("Advance GDP q/q") == "GDP_QOQ"
+    assert map_event_title_to_indicator("Prelim GDP q/q") == "GDP_QOQ"
+    assert map_event_title_to_indicator("Final GDP q/q") == "GDP_QOQ"
+    assert map_event_title_to_indicator("ISM Manufacturing PMI") == "ISM_MFG_PMI"
+    assert map_event_title_to_indicator("ISM Services PMI") == "ISM_SERVICES_PMI"
+
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        cache_file = Path(tmp_dir) / "ff_calendar.json"
+        stale_ts = (datetime.now(TZ_UTC) - timedelta(hours=2)).isoformat()
+        sample_payload = {
+            "fetched_at_utc": stale_ts,
+            "events": [
+                {
+                    "title": "Core PPI m/m",
+                    "country": "USD",
+                    "date": "2026-01-15T08:30:00-05:00",
+                    "impact": "High",
+                    "forecast": "0.2%",
+                    "previous": "0.3%",
+                },
+                {
+                    "title": "PPI m/m",
+                    "country": "USD",
+                    "date": "2026-01-15T08:30:00-05:00",
+                    "impact": "High",
+                    "forecast": "-0.2%",
+                    "previous": "0.1%",
+                },
+                {
+                    "title": "Unemployment Claims",
+                    "country": "USD",
+                    "date": "2026-01-15T08:30:00-05:00",
+                    "impact": "High",
+                    "forecast": "215K",
+                    "previous": "210K",
+                },
+            ],
+        }
+        cache_file.write_text(json.dumps(sample_payload), encoding="utf-8")
+
+        mock_session = MagicMock()
+        mock_resp = MagicMock()
+        mock_resp.status_code = 429
+        mock_session.get.return_value = mock_resp
+
+        provider = ForexFactoryProvider(cache_file, session=mock_session)
+        schedule = provider.fetch_schedule(force_refresh=False)
+        assert schedule.from_cache is True
+        assert schedule.is_stale_cache is True
+        assert any("429" in w for w in schedule.warnings)
+        assert len(schedule.events) == 3
+        assert len(schedule.groups) == 1
+        assert schedule.groups[0].is_concurrent_high_impact is True
+        assert schedule.groups[0].concurrency_warning is not None
+        assert "CONCURRENT HIGH-IMPACT EVENTS" in schedule.groups[0].concurrency_warning
+
+
+def test_auto_poll_scoped_idempotency() -> None:
+    """AUTO_POLL mencegah duplikasi; MANUAL_CLI tidak pernah diblokir."""
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        state_file = Path(tmp_dir) / "processed_events.json"
+        store = ProcessedEventStore(state_file)
+        release_ts = datetime(2026, 1, 15, 13, 30, 0, tzinfo=TZ_UTC)
+        bundle = RELEASE_BUNDLES["PPI_BUNDLE"]
+
+        mock_provider = MagicMock()
+        mock_provider.provider_name = "biquote"
+        mock_provider.fetch_live_actuals.return_value = {
+            "CORE_PPI_MOM": IndicatorReading("CORE_PPI_MOM", Decimal("0.4"), Decimal("0.2")),
+            "HEADLINE_PPI_MOM": IndicatorReading("HEADLINE_PPI_MOM", Decimal("0.1"), Decimal("-0.2")),
+        }
+
+        readings_1, err_1 = poll_for_bundle_release(
+            mock_provider,
+            bundle,
+            release_ts,
+            store,
+            dry_run=False,
+            now_fn=lambda: release_ts + timedelta(seconds=2),
+            sleep_fn=lambda _: None,
+        )
+        assert err_1 is None and readings_1 is not None
+
+        readings_2, err_2 = poll_for_bundle_release(
+            mock_provider,
+            bundle,
+            release_ts,
+            store,
+            dry_run=False,
+            now_fn=lambda: release_ts + timedelta(seconds=4),
+            sleep_fn=lambda _: None,
+        )
+        assert readings_2 is None
+        assert err_2 is not None and err_2.startswith("DUPLICATE_BLOCKED")
+
+        manual_res = evaluate_release(
+            bundle,
+            readings_1,
+            run_mode=RunMode.MANUAL_CLI,
+            timestamp_utc=release_ts,
+        )
+        assert manual_res.signal_bias == SignalBias.BEARISH
+
+
+def test_biquote_free_provider_revisions_past_guard_and_filters() -> None:
+    """Verifikasi Biquote: filter false-positive, revisedPrevious=0, raw thousands, & cegah berita basi."""
+    assert map_event_title_to_indicator("Private Nonfarm Payrolls") is None
+    assert map_event_title_to_indicator("U6 Unemployment Rate") is None
+    assert map_event_title_to_indicator("Cleveland Fed Median CPI m/m") is None
+    assert map_event_title_to_indicator("Core CPI n.s.a. m/m") is None
+    assert map_event_title_to_indicator("Real PCE m/m") is None
+    assert map_event_title_to_indicator("Initial Jobless Claims 4-Week Average") is None
+    assert map_event_title_to_indicator("Nonfarm Payrolls") == "NFP"
+    assert map_event_title_to_indicator("ISM Non-Manufacturing PMI") == "ISM_SERVICES_PMI"
+
+    # Normalisasi ribuan mentah + keamanan NaN pada Biquote
+    assert BiquoteProvider._parse_biquote_number(250000, "NFP", "none") == Decimal("250")
+    assert BiquoteProvider._parse_biquote_number(float("nan"), "NFP", "thousands") is None
+
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        cache_file = Path(tmp_dir) / "biquote_calendar.json"
+        release_ts = datetime(2026, 12, 15, 13, 30, 0, tzinfo=TZ_UTC)
+        biquote_payload = [
+            {
+                "id": "a:1",
+                "time": "2026-12-15T13:30:00Z",
+                "countryCode": "US",
+                "currency": "USD",
+                "name": "Core PPI m/m",
+                "importance": "medium",
+                "unit": "percent",
+                "multiplier": "none",
+                "actual": 0.4,
+                "forecast": 0.3,
+                "previous": 0.3,
+                "revisedPrevious": 0,
+            },
+            {
+                "id": "a:2",
+                "time": "2026-12-15T13:30:00Z",
+                "countryCode": "US",
+                "currency": "USD",
+                "name": "PPI m/m",
+                "importance": "high",
+                "unit": "percent",
+                "multiplier": "none",
+                "actual": 0.6,
+                "forecast": 0.3,
+                "previous": 0.3,
+                "revisedPrevious": None,
+            },
+        ]
+        mock_session = MagicMock()
+        mock_resp = MagicMock()
+        mock_resp.status_code = 200
+        mock_resp.json.return_value = biquote_payload
+        mock_session.get.return_value = mock_resp
+
+        provider = BiquoteProvider(cache_file, session=mock_session)
+        schedule = provider.fetch_schedule(force_refresh=True)
+
+        # allow_past_fallback=False mencegah auto-poll memproses berita basi 2 hari yang lalu
+        _, _, stale_ts = extract_prefill_for_bundle(
+            RELEASE_BUNDLES["PPI_BUNDLE"],
+            schedule,
+            reference_utc=release_ts + timedelta(days=2),
+            allow_past_fallback=False,
+            past_grace_minutes=10,
+        )
+        assert stale_ts is None
+
+        readings = provider.fetch_live_actuals(RELEASE_BUNDLES["PPI_BUNDLE"], release_ts)
+        assert "CORE_PPI_MOM" in readings and "HEADLINE_PPI_MOM" in readings
+        assert readings["CORE_PPI_MOM"].old_previous == Decimal("0.3")
+        assert readings["CORE_PPI_MOM"].revised_previous == Decimal("0")
+
+        scored = evaluate_release("PPI_BUNDLE", readings, run_mode=RunMode.AUTO_POLL)
+        assert scored.revision_z_score == Decimal("-1.5")
+        assert scored.revision_contribution == Decimal("-0.225")
+        assert any("PERINGATAN: REVISI BESAR BERLAWANAN ARAH" in w for w in scored.warnings)
+
+
+# ==============================================================================
+# 12. Pengujian Refactor Baru (7 Skenario Wajib + Guardrail & Dynamic Bypass)
+# ==============================================================================
+def test_valid_signal_never_labeled_insignificant_in_asymmetric_regimes() -> None:
+    """Test 1: +0.47 (HAWKISH_FED) & -0.47 (DOVISH_FED) -> VALID + SEDANG, bukan TIDAK SIGNIFIKAN."""
+    # Core PPI: (0.294 - 0.20) / 0.20 = +0.47 eksak
+    hawkish_res = evaluate_release(
+        "PPI_BUNDLE",
+        {"CORE_PPI_MOM": IndicatorReading("CORE_PPI_MOM", Decimal("0.294"), Decimal("0.20"))},
+        market_regime=MarketRegime.HAWKISH_FED,
+    )
+    assert hawkish_res.final_composite == Decimal("0.47")
+    assert hawkish_res.signal_bias == SignalBias.BEARISH
+    assert hawkish_res.magnitude == MagnitudeTier.MODERATE
+    assert hawkish_res.magnitude.label_id == "SEDANG"
+
+    # Core PPI: (0.106 - 0.20) / 0.20 = -0.47 eksak
+    dovish_res = evaluate_release(
+        "PPI_BUNDLE",
+        {"CORE_PPI_MOM": IndicatorReading("CORE_PPI_MOM", Decimal("0.106"), Decimal("0.20"))},
+        market_regime=MarketRegime.DOVISH_FED,
+    )
+    assert dovish_res.final_composite == Decimal("-0.47")
+    assert dovish_res.signal_bias == SignalBias.BULLISH
+    assert dovish_res.magnitude == MagnitudeTier.MODERATE
+    assert dovish_res.magnitude.label_id == "SEDANG"
+
+    # Zona netral / TIDAK ENTRY (+0.65 pada GEOPOLITICAL_RISK) -> selalu TIDAK SIGNIFIKAN
+    neutral_geo = evaluate_release(
+        "PPI_BUNDLE",
+        {"CORE_PPI_MOM": IndicatorReading("CORE_PPI_MOM", Decimal("0.33"), Decimal("0.20"))},
+        market_regime=MarketRegime.GEOPOLITICAL_RISK,
+    )
+    assert neutral_geo.signal_bias == SignalBias.NO_TRADE
+    assert neutral_geo.magnitude == MagnitudeTier.INSIGNIFICANT
+
+
+def test_xau_relevance_filter_qualitative_fomc_crude_and_chicago_pmi() -> None:
+    """Test 2: FOMC lolos TINGGI (KUALITATIF), Crude Oil -> IGNORED, Chicago PMI -> SEDANG."""
+    fomc_cat, fomc_lbl, fomc_pkg = classify_xau_event("FOMC Meeting Minutes", "USD", "High", None)
+    assert fomc_cat == EventCategory.QUALITATIVE_HIGH
+    assert fomc_lbl == "TINGGI (KUALITATIF)"
+    assert fomc_pkg == "FOMC_FED"
+
+    powell_cat, powell_lbl, _ = classify_xau_event("Fed Chair Powell Speaks", "USD", "Medium", None)
+    assert powell_cat == EventCategory.QUALITATIVE_HIGH
+    assert powell_lbl == "TINGGI (KUALITATIF)"
+
+    crude_cat, crude_lbl, _ = classify_xau_event("EIA Crude Oil Stocks Change", "USD", "High", None)
+    assert crude_cat == EventCategory.IGNORED
+    assert crude_lbl == "RENDAH"
+
+    chicago_cat, chicago_lbl, _ = classify_xau_event("MNI Chicago Business Barometer", "USD", "High", None)
+    assert chicago_cat == EventCategory.SECONDARY_MACRO
+    assert chicago_lbl == "SEDANG"
+
+    # Pastikan FOMC tanpa forecast/actual tetap lolos parsing BiquoteProvider
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        provider = BiquoteProvider(Path(tmp_dir) / "bq.json")
+        events, _ = provider._parse_rows(
+            [
+                {
+                    "id": "q1",
+                    "time": "2026-12-30T19:00:00Z",
+                    "countryCode": "US",
+                    "currency": "USD",
+                    "name": "FOMC Meeting Minutes",
+                    "importance": "medium",
+                    "type": "event",
+                    "actual": None,
+                    "forecast": None,
+                    "previous": None,
+                },
+                {
+                    "id": "c1",
+                    "time": "2026-12-30T15:30:00Z",
+                    "countryCode": "US",
+                    "currency": "USD",
+                    "name": "EIA Crude Oil Stocks Change",
+                    "importance": "high",
+                    "type": "indicator",
+                },
+                {
+                    "id": "p1",
+                    "time": "2026-12-30T14:45:00Z",
+                    "countryCode": "US",
+                    "currency": "USD",
+                    "name": "Chicago PMI",
+                    "importance": "high",
+                    "type": "indicator",
+                },
+            ]
+        )
+        by_name = {e.title: e for e in events}
+        assert "FOMC Meeting Minutes" in by_name
+        assert by_name["FOMC Meeting Minutes"].category == EventCategory.QUALITATIVE_HIGH
+        assert by_name["FOMC Meeting Minutes"].xau_impact_label == "TINGGI (KUALITATIF)"
+        assert by_name["FOMC Meeting Minutes"].bundle_key == "FOMC_FED"
+        assert by_name["EIA Crude Oil Stocks Change"].category == EventCategory.IGNORED
+        assert by_name["Chicago PMI"].category == EventCategory.SECONDARY_MACRO
+        assert by_name["Chicago PMI"].xau_impact_label == "SEDANG"
+
+
+def test_cross_enrichment_biquote_and_forexfactory_and_dynamic_bypass() -> None:
+    """Test 3: Backfill Fcst/Prev yang None tanpa menimpa data valid Biquote + merge FOMC/Holiday."""
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        tmp = Path(tmp_dir)
+        bq_provider = BiquoteProvider(tmp / "bq.json")
+        ff_provider = ForexFactoryProvider(tmp / "ff.json")
+        ref_utc = datetime(2026, 12, 30, 12, 0, 0, tzinfo=TZ_UTC)
+
+        # Biquote: Claims tidak punya Fcst/Prev; Core PPI punya Fcst=0.0 (valid!)
+        bq_events, bq_hols = bq_provider._parse_rows(
+            [
+                {
+                    "id": "bq-claims",
+                    "time": "2026-12-31T13:30:00Z",
+                    "countryCode": "US",
+                    "currency": "USD",
+                    "name": "Initial Jobless Claims",
+                    "importance": "high",
+                    "unit": "none",
+                    "multiplier": "thousands",
+                    "actual": None,
+                    "forecast": None,
+                    "previous": None,
+                },
+                {
+                    "id": "bq-ppi",
+                    "time": "2026-12-31T13:30:00Z",
+                    "countryCode": "US",
+                    "currency": "USD",
+                    "name": "Core PPI m/m",
+                    "importance": "medium",
+                    "unit": "percent",
+                    "multiplier": "none",
+                    "actual": None,
+                    "forecast": 0.0,
+                    "previous": 0.3,
+                },
+            ]
+        )
+        # ForexFactory: punya Fcst/Prev Claims, Core PPI berbeda (JANGAN timpa 0.0 Biquote!), FOMC, & Bank Holiday
+        ff_events, ff_hols = ff_provider._parse_ff_events(
+            [
+                {
+                    "title": "Unemployment Claims",
+                    "country": "USD",
+                    "date": "2026-12-31T08:30:00-05:00",
+                    "impact": "High",
+                    "forecast": "220K",
+                    "previous": "214K",
+                },
+                {
+                    "title": "Core PPI m/m",
+                    "country": "USD",
+                    "date": "2026-12-31T08:30:00-05:00",
+                    "impact": "High",
+                    "forecast": "0.5%",
+                    "previous": "0.9%",
+                },
+                {
+                    "title": "FOMC Meeting Minutes",
+                    "country": "USD",
+                    "date": "2026-12-30T14:00:00-05:00",
+                    "impact": "High",
+                    "forecast": "",
+                    "previous": "",
+                },
+                {
+                    "title": "Bank Holiday",
+                    "country": "USD",
+                    "date": "2026-12-31T00:00:00-05:00",
+                    "impact": "Holiday",
+                },
+            ]
+        )
+
+        from models import ScheduleFetchResult
+        from data_fetcher import group_events_by_timestamp
+
+        primary = ScheduleFetchResult(
+            provider="biquote",
+            events=bq_events,
+            groups=group_events_by_timestamp(bq_events),
+            from_cache=False,
+            is_stale_cache=False,
+            fetched_at_utc=ref_utc,
+            bank_holidays=bq_hols,
+        )
+        ff_sched = ScheduleFetchResult(
+            provider="forexfactory",
+            events=ff_events,
+            groups=group_events_by_timestamp(ff_events),
+            from_cache=True,
+            is_stale_cache=False,
+            fetched_at_utc=ref_utc,
+            bank_holidays=ff_hols,
+        )
+
+        enriched = enrich_schedule_with_forexfactory(primary, ff_sched, reference_utc=ref_utc)
+        by_title = {e.title: e for e in enriched.events}
+
+        # Claims ter-backfill dari ForexFactory
+        assert by_title["Initial Jobless Claims"].forecast == Decimal("220")
+        assert by_title["Initial Jobless Claims"].previous == Decimal("214")
+        assert by_title["Initial Jobless Claims"].enriched_from == "forexfactory"
+
+        # Data valid Biquote (0.0% & 0.3%) TIDAK ditimpa oleh 0.5% / 0.9% dari FF!
+        assert by_title["Core PPI m/m"].forecast == Decimal("0")
+        assert by_title["Core PPI m/m"].previous == Decimal("0.3")
+
+        # Event kualitatif FOMC & Bank Holiday ter-merge dari FF + memicu THIN_LIQUIDITY
+        assert "FOMC Meeting Minutes" in by_title
+        assert by_title["FOMC Meeting Minutes"].category == EventCategory.QUALITATIVE_HIGH
+        assert enriched.suggest_thin_liquidity is True
+        assert enriched.thin_liquidity_alert is not None
+
+        # Uji Dynamic Cache Bypass: T-20 menit (lolos cooldown 90 detik) -> bypass True;
+        # T-20 menit (baru fetch 20 detik lalu) -> rate-limit guard -> bypass False
+        upcoming_time = datetime(2026, 12, 31, 13, 10, 0, tzinfo=TZ_UTC)
+        assert should_bypass_schedule_cache(
+            enriched.events,
+            upcoming_time - timedelta(seconds=90),
+            current_utc=upcoming_time,
+        ) is True
+        assert should_bypass_schedule_cache(
+            enriched.events,
+            upcoming_time - timedelta(seconds=20),
+            current_utc=upcoming_time,
+        ) is False
+
+
+def test_sensitive_bundle_nfp_extreme_opposing_revision_hard_conflict() -> None:
+    """Test 4: Revisi NFP ekstrem berlawanan (Z_rev = -1.60 vs Primary = +0.80) -> Konflik Keras 3."""
+    # NFP Actual 232K vs Fcst 180K -> (232 - 180)/65 = +0.80 (bobot 1.00 jika hanya NFP aktif)
+    # Revisi: Old 200K -> Revised 96K -> (96 - 200)/65 = -104/65 = -1.60
+    # Koefisien NFP = 0.25 -> Rev_Contribution = 0.25 * (-1.60) = -0.40
+    res = evaluate_release(
+        "NFP_BUNDLE",
+        {
+            "NFP": IndicatorReading(
+                "NFP",
+                actual=Decimal("232"),
+                forecast=Decimal("180"),
+                old_previous=Decimal("200"),
+                revised_previous=Decimal("96"),
+            )
+        },
+        market_regime=MarketRegime.NORMAL,
+    )
+    assert res.primary_composite == Decimal("0.8")
+    assert res.revision_z_score == Decimal("-1.6")
+    assert res.revision_contribution == Decimal("-0.40")
+    assert res.has_hard_conflict is True
+    assert res.signal_bias == SignalBias.CONFLICT
+    assert any("KONFLIK REVISI EKSTREM" in reason for reason in res.conflict_reasons)
+
+    # Uji batas clip +/-1.00 pada Retail Sales (paket sensitif revisi 0.25)
+    # Old 0.5% -> Revised 2.25% -> delta +1.75 / 0.35 = +5.00 -> 0.25*5.00 = 1.25 -> clipped +1.00
+    retail_res = evaluate_release(
+        "RETAIL_SALES_BUNDLE",
+        {
+            "CORE_RETAIL_SALES_MOM": IndicatorReading(
+                "CORE_RETAIL_SALES_MOM",
+                actual=Decimal("0.70"),
+                forecast=Decimal("0.35"),
+                old_previous=Decimal("0.50"),
+                revised_previous=Decimal("2.25"),
+            )
+        },
+    )
+    assert retail_res.revision_contribution == Decimal("1.00")
+
+
+def test_cpi_recalibration_pce_yoy_and_defensive_multiplier_guardrail() -> None:
+    """Test 5: Kalibrasi CPI (0.58/0.18/0.14/0.10), PCE YoY, & guardrail pengali defensif."""
+    # 5a. CPI Core MoM panas (Z=+2.0) + Headline MoM sedikit negatif (Z=-0.50, bobot 0.18 < 0.20)
+    #     -> TIDAK memicu blokir palsu (tetap BEARISH VALID)
+    cpi_ok = evaluate_release(
+        "CPI_BUNDLE",
+        {
+            "CORE_CPI_MOM": IndicatorReading("CORE_CPI_MOM", Decimal("0.5"), Decimal("0.3")),
+            "HEADLINE_CPI_MOM": IndicatorReading("HEADLINE_CPI_MOM", Decimal("0.25"), Decimal("0.3")),
+            "CORE_CPI_YOY": IndicatorReading("CORE_CPI_YOY", Decimal("3.2"), Decimal("3.2")),
+            "HEADLINE_CPI_YOY": IndicatorReading("HEADLINE_CPI_YOY", Decimal("3.0"), Decimal("3.0")),
+        },
+    )
+    assert cpi_ok.has_hard_conflict is False
+    assert cpi_ok.signal_bias == SignalBias.BEARISH
+
+    # 5b. Headline CPI MoM ekstrem berlawanan (Z=-1.60) -> tetap terblokir Konflik Keras 2
+    cpi_extreme = evaluate_release(
+        "CPI_BUNDLE",
+        {
+            "CORE_CPI_MOM": IndicatorReading("CORE_CPI_MOM", Decimal("0.5"), Decimal("0.3")),
+            "HEADLINE_CPI_MOM": IndicatorReading("HEADLINE_CPI_MOM", Decimal("0.14"), Decimal("0.3")),
+            "CORE_CPI_YOY": IndicatorReading("CORE_CPI_YOY", Decimal("3.2"), Decimal("3.2")),
+            "HEADLINE_CPI_YOY": IndicatorReading("HEADLINE_CPI_YOY", Decimal("3.0"), Decimal("3.0")),
+        },
+    )
+    assert cpi_extreme.has_hard_conflict is True
+    assert cpi_extreme.signal_bias == SignalBias.CONFLICT
+
+    # 5c. PCE_BUNDLE dengan YoY lengkap (0.55/0.20/0.15/0.10) + zero dilution jika hanya MoM
+    pce_full = evaluate_release(
+        "PCE_BUNDLE",
+        {
+            "CORE_PCE_MOM": IndicatorReading("CORE_PCE_MOM", Decimal("0.4"), Decimal("0.3")),
+            "HEADLINE_PCE_MOM": IndicatorReading("HEADLINE_PCE_MOM", Decimal("0.4"), Decimal("0.3")),
+            "CORE_PCE_YOY": IndicatorReading("CORE_PCE_YOY", Decimal("2.9"), Decimal("2.8")),
+            "HEADLINE_PCE_YOY": IndicatorReading("HEADLINE_PCE_YOY", Decimal("2.6"), Decimal("2.5")),
+        },
+    )
+    assert pce_full.primary_composite == Decimal("1.00")
+    assert pce_full.signal_bias == SignalBias.BEARISH
+
+    pce_mom_only = evaluate_release(
+        "PCE_BUNDLE",
+        {
+            "CORE_PCE_MOM": IndicatorReading("CORE_PCE_MOM", Decimal("0.4"), Decimal("0.3")),
+            "HEADLINE_PCE_MOM": IndicatorReading("HEADLINE_PCE_MOM", Decimal("0.4"), Decimal("0.3")),
+        },
+    )
+    assert pce_mom_only.primary_composite == Decimal("1.0")
+
+    # 5d. Guardrail Double-Counting: GEOPOLITICAL_RISK + M=1.50 dibatasi ke 1.00x secara default
+    guarded = evaluate_release(
+        "PPI_BUNDLE",
+        {"CORE_PPI_MOM": IndicatorReading("CORE_PPI_MOM", Decimal("0.33"), Decimal("0.20"))},
+        market_regime=MarketRegime.GEOPOLITICAL_RISK,
+        macro_multiplier=Decimal("1.50"),
+        force_multiplier=False,
+    )
+    assert guarded.macro_multiplier == Decimal("1.00")
+    assert guarded.final_composite == Decimal("0.65")
+    assert guarded.signal_bias == SignalBias.NO_TRADE
+    assert any("PERINGATAN PENGALI DEFENSIF" in w for w in guarded.warnings)
+
+    # Dengan force_multiplier=True: tetap pakai 1.50x (+0.975 -> BEARISH) + peringatan tegas
+    forced = evaluate_release(
+        "PPI_BUNDLE",
+        {"CORE_PPI_MOM": IndicatorReading("CORE_PPI_MOM", Decimal("0.33"), Decimal("0.20"))},
+        market_regime=MarketRegime.GEOPOLITICAL_RISK,
+        macro_multiplier=Decimal("1.50"),
+        force_multiplier=True,
+    )
+    assert forced.macro_multiplier == Decimal("1.50")
+    assert forced.final_composite == Decimal("0.975")
+    assert forced.signal_bias == SignalBias.BEARISH
+    assert any("PERINGATAN PENGALI DEFENSIF" in w for w in forced.warnings)
+
+
+def test_thin_liquidity_regime_and_bank_holiday_auto_detection() -> None:
+    """Test 6: THIN_LIQUIDITY dari Bank Holiday (>=2 EUR/GBP/JPY atau USD); +0.85 NO_TRADE, +0.95 BEARISH."""
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        ff = ForexFactoryProvider(Path(tmp_dir) / "ff.json")
+        ref_utc = datetime(2026, 12, 31, 12, 0, 0, tzinfo=TZ_UTC)
+
+        # >= 2 mata uang utama non-USD (EUR + JPY) libur pada H+1 (2027-01-01) -> memicu THIN_LIQUIDITY
+        _, holidays = ff._parse_ff_events(
+            [
+                {"title": "Bank Holiday", "country": "EUR", "date": "2027-01-01T00:00:00-05:00", "impact": "Holiday"},
+                {"title": "Bank Holiday", "country": "JPY", "date": "2027-01-01T00:00:00-05:00", "impact": "Holiday"},
+            ]
+        )
+        suggest, alert = detect_thin_liquidity_from_holidays(holidays, reference_utc=ref_utc)
+        assert suggest is True
+        assert alert is not None and "THIN_LIQUIDITY" in alert
+
+        # Hanya 1 mata uang non-USD (JPY saja) -> tidak memicu
+        _, single_hol = ff._parse_ff_events(
+            [{"title": "Bank Holiday", "country": "JPY", "date": "2027-01-01T00:00:00-05:00", "impact": "Holiday"}]
+        )
+        suggest_single, _ = detect_thin_liquidity_from_holidays(single_hol, reference_utc=ref_utc)
+        assert suggest_single is False
+
+    # Evaluasi ambang +/-0.90 pada THIN_LIQUIDITY
+    # Core PPI: (0.37 - 0.20) / 0.20 = +0.85 -> TIDAK ENTRY & TIDAK SIGNIFIKAN
+    res_85 = evaluate_release(
+        "PPI_BUNDLE",
+        {"CORE_PPI_MOM": IndicatorReading("CORE_PPI_MOM", Decimal("0.37"), Decimal("0.20"))},
+        market_regime=MarketRegime.THIN_LIQUIDITY,
+    )
+    assert res_85.final_composite == Decimal("0.85")
+    assert res_85.signal_bias == SignalBias.NO_TRADE
+    assert res_85.magnitude == MagnitudeTier.INSIGNIFICANT
+
+    # Core PPI: (0.39 - 0.20) / 0.20 = +0.95 -> BEARISH VALID & SEDANG
+    res_95 = evaluate_release(
+        "PPI_BUNDLE",
+        {"CORE_PPI_MOM": IndicatorReading("CORE_PPI_MOM", Decimal("0.39"), Decimal("0.20"))},
+        market_regime=MarketRegime.THIN_LIQUIDITY,
+    )
+    assert res_95.final_composite == Decimal("0.95")
+    assert res_95.signal_bias == SignalBias.BEARISH
+    assert res_95.magnitude == MagnitudeTier.MODERATE
+
+
+def test_cross_bundle_conflict_detection_for_concurrent_releases() -> None:
+    """Test 7: Konflik lintas-paket saat rilis [SERENTAK] (GDP panas vs Jobless Claims lemah)."""
+    # GDP q/q panas: (3.3 - 3.0) / 0.30 = +1.00 (BEARISH XAUUSD)
+    gdp_res = evaluate_release(
+        "GDP_QOQ_RELEASE",
+        {"GDP_QOQ": IndicatorReading("GDP_QOQ", Decimal("3.3"), Decimal("3.0"))},
+    )
+    # Initial Jobless Claims naik tajam (polaritas -1): -(233 - 215) / 12 = -1.50 (BULLISH XAUUSD)
+    claims_res = evaluate_release(
+        "INITIAL_JOBLESS_CLAIMS_RELEASE",
+        {"INITIAL_JOBLESS_CLAIMS": IndicatorReading("INITIAL_JOBLESS_CLAIMS", Decimal("233"), Decimal("215"))},
+    )
+
+    cross_eval = evaluate_cross_bundle_conflict([gdp_res, claims_res])
+    assert cross_eval.has_cross_conflict is True
+    assert cross_eval.status == CrossBundleStatus.CROSS_CONFLICT
+    assert cross_eval.status.value == "KONFLIK LINTAS-PAKET (TUNGGU 15 MENIT)"
+    assert cross_eval.conflict_summary is not None
+
+    tg_html = build_cross_bundle_telegram_html(cross_eval)
+    assert "KONFLIK LINTAS-PAKET (TUNGGU 15 MENIT)" in tg_html
+    assert "[ ] Arah DXY Terkonfirmasi" in tg_html
+
+    # Kasus searah (GDP panas + Claims turun kuat -> sama-sama BEARISH) -> ALIGNED
+    claims_strong = evaluate_release(
+        "INITIAL_JOBLESS_CLAIMS_RELEASE",
+        {"INITIAL_JOBLESS_CLAIMS": IndicatorReading("INITIAL_JOBLESS_CLAIMS", Decimal("203"), Decimal("215"))},
+    )
+    aligned_eval = evaluate_cross_bundle_conflict([gdp_res, claims_strong])
+    assert aligned_eval.has_cross_conflict is False
+    assert aligned_eval.status == CrossBundleStatus.ALIGNED
+
+
+# ==============================================================================
+# Runner Simulasi Visual Interaktif (`python test_simulation.py`)
+# ==============================================================================
+def run_visual_simulation() -> int:
+    """Jalankan seluruh 15 suite verifikasi dan tampilkan contoh dashboard Bahasa Indonesia."""
+    console = Console()
+    console.print(Rule("[bold cyan]Sistem Analisis Berita XAUUSD — Verifikasi & Simulasi[/bold cyan]"))
+
+    test_ppi_scenarios_bullish_bearish_and_conflict()
+    test_exact_decimal_ieee754_boundary()
+    test_zero_value_safety()
+    test_inverse_polarity_indicators()
+    test_nfp_two_tier_conflict_filter()
+    test_additive_revision_and_opposing_warning()
+    test_regime_asymmetry_geopolitical_risk()
+    test_locale_unit_parser_and_plausibility()
+    test_dst_conversion_html_escaping_and_secret_sanitization()
+    test_single_indicator_ism_services_pmi()
+    test_anomaly_zscore_cap_and_validation()
+    test_dry_run_isolation_and_csv_schema()
+    test_ff_mapping_stale_cache_fallback_and_concurrent_grouping()
+    test_auto_poll_scoped_idempotency()
+    test_biquote_free_provider_revisions_past_guard_and_filters()
+    test_valid_signal_never_labeled_insignificant_in_asymmetric_regimes()
+    test_xau_relevance_filter_qualitative_fomc_crude_and_chicago_pmi()
+    test_cross_enrichment_biquote_and_forexfactory_and_dynamic_bypass()
+    test_sensitive_bundle_nfp_extreme_opposing_revision_hard_conflict()
+    test_cpi_recalibration_pce_yoy_and_defensive_multiplier_guardrail()
+    test_thin_liquidity_regime_and_bank_holiday_auto_detection()
+    test_cross_bundle_conflict_detection_for_concurrent_releases()
+
+    ppi_bull, ppi_bear, ppi_conflict = _evaluate_ppi_scenarios()
+    nfp_conflict, nfp_soft_div, _ = _evaluate_nfp_conflict_scenarios()
+    geo_pos, geo_neg = _evaluate_regime_asymmetry_scenarios()
+
+    console.print("[bold green]SELURUH 22 SUITE VERIFIKASI LOLOS TANPA ERROR.[/bold green]\n")
+
+    showcase = [
+        ("Skenario 1A: PPI AS — Bullish XAUUSD (BUY)", ppi_bull),
+        ("Skenario 1B: PPI AS — Bearish XAUUSD (SELL)", ppi_bear),
+        ("Skenario 1C: PPI AS — Konflik / Campuran (Tunggu 15 Menit)", ppi_conflict),
+        ("Skenario 5A: NFP AS — Konflik Keras (NFP Panas + Pengangguran Naik)", nfp_conflict),
+        ("Skenario 5B: NFP AS — Divergensi Minor Lunak (AHE Dingin)", nfp_soft_div),
+        ("Skenario 7A: RISIKO GEOPOLITIK (+0.65 -> TIDAK ENTRY)", geo_pos),
+        ("Skenario 7B: RISIKO GEOPOLITIK (-0.65 -> BULLISH VALID)", geo_neg),
+    ]
+    for title, result in showcase:
+        console.print(Rule(f"[bold white]{title}[/bold white]"))
+        render_terminal_dashboard(result, console=console, dry_run=True)
+
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(run_visual_simulation())

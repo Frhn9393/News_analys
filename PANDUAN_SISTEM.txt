@@ -1,0 +1,441 @@
+================================================================================
+        PANDUAN LENGKAP & CARA KERJA SISTEM ANALISIS BERITA EKONOMI XAUUSD
+================================================================================
+
+Dokumen ini menjelaskan secara menyeluruh arsitektur, cara kerja mesin
+kuantitatif, rincian seluruh fitur, serta panduan penggunaan harian untuk
+Sistem Analisis Berita Ekonomi XAUUSD (Gold) di folder e:\News_analysis.
+
+
+================================================================================
+BAGIAN 1 — GAMBARAN BESAR & ARSITEKTUR SISTEM
+================================================================================
+
+Sistem ini dirancang sebagai mesin pendukung keputusan kuantitatif
+(quantitative decision-support engine) untuk trading XAUUSD (Emas) saat rilis
+berita makroekonomi Amerika Serikat berdampak tinggi (High-Impact USD News).
+
+Empat tujuan utama sistem:
+1. Mengukur tingkat "kejutan" (surprise) secara objektif dalam satuan standar
+   deviasi (Z-Score), bukan sekadar menebak warna hijau/merah di kalender.
+2. Menyaring jebakan whipsaw saat dua data rilis bersamaan dengan arah saling
+   bertabrakan (misalnya NFP naik tajam, tetapi pengangguran juga naik tajam).
+3. Menyesuaikan sensitivitas sinyal dengan kondisi pasar (Regime Makro),
+   misalnya saat tensi geopolitik aktif di mana emas punya arus safe-haven kuat.
+4. Menjamin kecepatan eksekusi lokal di bawah 100 ms (aktual ~5 ms) dengan
+   perlindungan typo, keamanan token rahasia, dan jurnal kalibrasi pasca-rilis.
+
+--------------------------------------------------------------------------------
+ALUR DATA END-TO-END
+--------------------------------------------------------------------------------
+
+[Sumber Jadwal / Input]           [Mesin Inti]                  [Output Non-Blokir]
+-----------------------           ------------                  -------------------
+Biquote API (Gratis)    -+                                   +-> 1. Dashboard Rich (<10 ms)
+ForexFactory (Cadangan) -+-> data_fetcher.py -> utils.py ----+-> 2. Jurnal CSV (logs/news_journal.csv)
+Input Manual CLI (<1s)  -+   (Prefill/Poll)    (Parser &     |
+                                                Guardrail)   +-> 3. Telegram HTML (timeout 2s/4s,
+                                                    |               1 retry, sensor token)
+                                                    v
+                                            scoring_engine.py
+                                       (Exact Decimal Math + Filter
+                                        Konflik + Regime Asimetris)
+
+--------------------------------------------------------------------------------
+PETA MODUL & TANGGUNG JAWAB SETIAP FILE
+--------------------------------------------------------------------------------
+- models.py          : Definisi tipe data ketat (frozen dataclasses & enums)
+                       agar data tidak dapat termutasi sembarangan.
+- config.py          : Pemuat .env, seluruh konstanta kuantitatif Decimal,
+                       4 aturan regime, registri 17 indikator AS, dan 9 paket
+                       rilis (release bundles).
+- utils.py           : Parser angka lintas-lokal, pengaman batas wajar
+                       (fat-finger guardrail), konversi zona waktu EST/EDT <->
+                       WIB, sensor rahasia (secret hygiene), dan JSON atomik.
+- data_fetcher.py    : Adapter provider kalender (Biquote, ForexFactory,
+                       Finnhub, TradingEconomics, Manual), cache anti-HTTP 429,
+                       deteksi rilis serentak, dan auto-polling + deduplikasi.
+- scoring_engine.py  : Seluruh perhitungan matematis presisi (decimal.Decimal),
+                       revisi aditif, filter konflik 2 tingkat, dan klasifikasi
+                       sinyal berbasis regime.
+- notifier.py        : Tampilan dashboard terminal berwarna (rich) dan pengirim
+                       notifikasi Telegram HTML berbahasa Indonesia.
+- logger.py          : Penulis jurnal kalibrasi logs/news_journal.csv 19 kolom
+                       dengan proteksi mode latihan (dry-run).
+- main.py            : Menu Utama Interaktif & seluruh alur CLI (--schedule,
+                       --manual, --poll, --test-telegram, --dry-run, dll.).
+- jalankan.bat       : Launcher 1-klik untuk Windows (langsung membuka Menu
+                       Utama tanpa perlu mengetik path .venv).
+- test_simulation.py : 15 suite verifikasi otomatis (pytest) + simulasi visual.
+
+
+================================================================================
+BAGIAN 2 — CARA KERJA MESIN KUANTITATIF (LANGKAH DEMI LANGKAH)
+================================================================================
+
+Semua perhitungan di scoring_engine.py menggunakan KONVENSI TANDA HAWKISHNESS
+dan tipe data decimal.Decimal (menghilangkan bug floating-point biner IEEE-754
+seperti (0.3 - 0.2) / 0.2 = 0.4999999999999999):
+
+  * Tanda POSITIF (+) = HAWKISH USD
+    Ekonomi/inflasi AS lebih panas dari ekspektasi -> USD cenderung menguat ->
+    BEARISH XAUUSD (BIAS SELL).
+
+  * Tanda NEGATIF (-) = DOVISH USD
+    Ekonomi/inflasi AS lebih lemah dari ekspektasi -> USD cenderung melemah ->
+    BULLISH XAUUSD (BIAS BUY).
+
+--------------------------------------------------------------------------------
+TAHAP 1 — Z-SCORE TERPOLARITAS PER KOMPONEN
+--------------------------------------------------------------------------------
+Untuk setiap indikator aktif i (wajib memiliki nilai Actual dan Forecast bukan
+None; angka 0.0% tetap dihitung valid dan tidak pernah dianggap hilang):
+
+  Z_raw_i = polarity_i * (Actual_i - Forecast_i) / Historical_Std_Dev_i
+  Z_i     = clip(Z_raw_i, -5.00, +5.00)
+
+Penjelasan:
+- Polaritas (+1 vs -1):
+  * Inflasi, pertumbuhan, NFP, dan upah memiliki polarity = +1 (angka di atas
+    forecast -> positif / Hawkish USD).
+  * Unemployment Rate dan Initial Jobless Claims memiliki polarity = -1 karena
+    angka lebih tinggi berarti pasar tenaga kerja melemah (Dovish USD ->
+    Bullish Emas).
+- Historical Standard Deviation (sigma):
+  Menyamakan skala kejutan antar indikator yang satuannya berbeda. Contohnya,
+  selisih 0.2% pada Core PPI = 1.00 sigma, setara bobot kejutannya dengan
+  selisih 65K pada NFP = 1.00 sigma.
+- Batas Anomali / Winsorization (+/- 5.00):
+  Jika |Z_raw_i| > 5.00, Z_i dipotong ke +5.00 atau -5.00 dan sistem memicu:
+  "PERINGATAN: ANOMALI Z-SCORE DIBATASI +/-5.00 (VERIFIKASI DATA)"
+  agar lonjakan data ekstrem atau typo tidak merusak skor komposit.
+
+--------------------------------------------------------------------------------
+TAHAP 2 — NORMALISASI BOBOT DINAMIS (ZERO DILUTION)
+--------------------------------------------------------------------------------
+Setiap paket rilis memiliki jumlah bobot baku persis 1.00 (misal CPI_BUNDLE:
+Core CPI m/m 0.55, Headline CPI m/m 0.20, Core CPI y/y 0.15, Headline CPI y/y
+0.10).
+
+- Jika salah satu sub-indikator dilewati (misalnya hanya input MoM dan melewati
+  YoY), sistem TIDAK membiarkan bobot kosong mendilusi/mengecilkan skor.
+- Bobot indikator yang aktif dinormalisasi ulang agar totalnya tepat 1.00:
+
+  w'_i              = w_i / SUM(w_j untuk semua j yang aktif)
+  Primary_Composite = SUM(w'_i * Z_i untuk semua i yang aktif)
+
+--------------------------------------------------------------------------------
+TAHAP 3 — PENGUBAH REVISI ADITIF (ADDITIVE REVISION MODIFIER)
+--------------------------------------------------------------------------------
+Revisi data bulan sebelumnya (Old Previous -> Revised Previous) sering memicu
+reaksi pasar besar pada NFP, Core CPI, Core PPI, Core PCE, dan Core Retail
+Sales.
+
+Alih-alih memasukkan revisi ke bobot utama (yang justru mengecilkan skor ketika
+tidak ada revisi), revisi dihitung sebagai komponen tambahan (aditif) pada
+indikator revisi utama paket (primary_revision_indicator):
+
+  Z_rev            = clip(polarity_rev * (Revised - Old) / Std_Dev_rev, -5.00, +5.00)
+  Rev_Contribution = clip(0.15 * Z_rev, -0.75, +0.75)
+
+- Jika tidak ada revisi (Revised == Old) atau kosong, maka:
+  Rev_Contribution = 0.00 (nol dilusi!).
+- Skor mentah dan skor akhir:
+
+  Raw_Composite   = Primary_Composite + Rev_Contribution
+  Final_Composite = Raw_Composite * MACRO_MULTIPLIER
+
+  (MACRO_MULTIPLIER divalidasi ketat pada rentang [0.5, 2.0], default 1.0).
+
+--------------------------------------------------------------------------------
+TAHAP 4 — FILTER KONFLIK & DIVERGENSI DUA TINGKAT (SEBELUM PENGALI)
+--------------------------------------------------------------------------------
+Filter ini dievaluasi pada Z_i, bobot ternormalisasi w'_i, Primary_Composite,
+dan Z_rev SEBELUM dikalikan MACRO_MULTIPLIER agar menaikkan pengali tidak pernah
+menutupi konflik internal data.
+
+1. KONFLIK KERAS -> Memblokir BUY/SELL menjadi "KONFLIK / CAMPURAN (TUNGGU 15 MENIT)":
+   a) Komponen Utama vs Utama:
+      Dua indikator aktif yang masing-masing punya bobot ternormalisasi
+      w'_i >= 0.20 memiliki tanda berlawanan (+ vs -) DAN keduanya punya
+      |Z| >= 0.50.
+      Contoh: Core PPI panas (+1.00) vs Headline PPI dingin (-1.20), atau NFP
+      panas (+1.08) vs Unemployment Rate naik tajam (-2.00).
+   b) Konflik Ekstrem Komponen Minor:
+      Indikator berbobot kecil (w'_i < 0.20, misal Average Hourly Earnings di
+      paket NFP dengan bobot 0.17) berlawanan arah dengan Primary_Composite
+      dengan kekuatan ekstrem |Z| >= 1.50.
+
+2. PERINGATAN LUNAK (NON-BLOKIR — Sinyal Tetap Keluar Disertai Peringatan):
+   a) Divergensi Komponen Minor:
+      Indikator berbobot w'_i < 0.20 berlawanan arah dengan Primary_Composite
+      dengan kekuatan 0.75 <= |Z| < 1.50.
+      -> Memunculkan "PERINGATAN: DIVERGENSI KOMPONEN MINOR".
+   b) Revisi Besar Berlawanan Arah:
+      |Z_rev| >= 1.00 dan arah Z_rev berlawanan dengan Primary_Composite.
+      -> Memunculkan "PERINGATAN: REVISI BESAR BERLAWANAN ARAH".
+
+--------------------------------------------------------------------------------
+TAHAP 5 — KLASIFIKASI SINYAL BERBASIS REGIME & TINGKAT KEKUATAN
+--------------------------------------------------------------------------------
+Ambang batas aktif per regime (REGIME_RULES di config.py):
+
+  Regime Pasar       | Syarat SELL (>=) | Syarat BUY (<=) | Karakteristik Pasar
+  -------------------+------------------+-----------------+-------------------------------
+  NORMAL             | +0.50            | -0.50           | Standar simetris.
+  GEOPOLITICAL_RISK  | +0.85            | -0.50           | Safe-haven emas aktif; syarat
+                     |                  |                 | SELL jauh lebih ketat.
+  HAWKISH_FED        | +0.45            | -0.60           | Pasar siap bunga tinggi; USD
+                     |                  |                 | lebih agresif saat data panas.
+  DOVISH_FED         | +0.60            | -0.45           | Pasar siap pangkas bunga; emas
+                     |                  |                 | melesat cepat saat data lemah.
+
+Urutan keputusan sinyal akhir:
+  1. Jika ada Konflik Keras                       -> KONFLIK / CAMPURAN (TUNGGU 15 MENIT)
+  2. Jika Final_Composite >= bearish_threshold    -> BEARISH XAUUSD VALID (BIAS SELL)
+  3. Jika Final_Composite <= -bullish_threshold   -> BULLISH XAUUSD VALID (BIAS BUY)
+  4. Selain itu                                   -> TIDAK ENTRY (DEVIASI TIDAK SIGNIFIKAN)
+
+Tingkat Kekuatan Sinyal berdasarkan abs(Final_Composite):
+  * < 0.50         : TIDAK SIGNIFIKAN (INSIGNIFICANT)
+  * 0.50 s/d <1.25 : SEDANG           (MODERATE)
+  * 1.25 s/d <2.00 : KUAT             (STRONG)
+  * >= 2.00        : EKSTREM          (EXTREME)
+
+--------------------------------------------------------------------------------
+CONTOH PERHITUNGAN NYATA (PAKET NFP DENGAN DIVERGENSI MINOR)
+--------------------------------------------------------------------------------
+Misalkan saat rilis NFP (Regime NORMAL, Pengali 1.0x):
+  1. NFP (bobot 0.50, std 65.0, polaritas +1):
+     Aktual 250K vs Forecast 180K -> Z = +1 * (250 - 180) / 65 = +1.0769
+  2. Unemployment Rate (bobot 0.33, std 0.10, polaritas -1):
+     Aktual 3.9% vs Forecast 4.1% -> Z = -1 * (3.9 - 4.1) / 0.10 = +2.0000
+  3. Average Hourly Earnings m/m (bobot 0.17, std 0.10, polaritas +1):
+     Aktual 0.2% vs Forecast 0.3% -> Z = +1 * (0.2 - 0.3) / 0.10 = -1.0000
+
+Perhitungan:
+  * Primary_Composite = 0.50(1.0769) + 0.33(2.00) + 0.17(-1.00) = +1.0285 (+1.03)
+  * Komponen utama (NFP & Unemployment) sama-sama positif -> TIDAK konflik keras.
+  * Komponen minor (AHE, bobot 0.17 < 0.20) negatif dengan |Z| = 1.00
+    (rentang 0.75..1.50) -> sinyal tetap valid, ditambah peringatan lunak
+    "PERINGATAN: DIVERGENSI KOMPONEN MINOR".
+  * Hasil Akhir: BEARISH XAUUSD VALID (BIAS SELL) | Skor +1.03 | Kekuatan SEDANG.
+
+
+================================================================================
+BAGIAN 3 — RINCIAN LENGKAP SELURUH FITUR YANG TERSEDIA
+================================================================================
+
+--------------------------------------------------------------------------------
+FITUR 1 — REGISTRI 17 INDIKATOR AS & 9 PAKET RILIS (+ INDIKATOR TUNGGAL BEBAS)
+--------------------------------------------------------------------------------
+A. 17 Indikator Terdaftar (dengan Std Dev, Polaritas, dan Batas Wajar):
+
+  [INFLASI — Semua Satuan PERSEN (%), Polaritas +1]
+  1. CORE_CPI_MOM            | std 0.10 | batas wajar [-1.5%,  2.0%]
+  2. HEADLINE_CPI_MOM        | std 0.10 | batas wajar [-2.0%,  2.5%]
+  3. CORE_CPI_YOY            | std 0.10 | batas wajar [-2.0%, 12.0%]
+  4. HEADLINE_CPI_YOY        | std 0.10 | batas wajar [-3.0%, 15.0%]
+  5. CORE_PPI_MOM            | std 0.20 | batas wajar [-2.5%,  2.5%]
+  6. HEADLINE_PPI_MOM        | std 0.25 | batas wajar [-3.0%,  3.0%]
+  7. CORE_PCE_MOM            | std 0.10 | batas wajar [-1.5%,  2.0%]
+  8. HEADLINE_PCE_MOM        | std 0.10 | batas wajar [-2.0%,  2.5%]
+
+  [KETENAGAKERJAAN]
+  9.  NFP                     | RIBUAN (K) | pol +1 | std 65.0 | [-1500K, 1500K]
+  10. UNEMPLOYMENT_RATE       | PERSEN (%) | pol -1 | std 0.10 | [  2.0%, 15.0%]
+  11. AVG_HOURLY_EARNINGS_MOM | PERSEN (%) | pol +1 | std 0.10 | [ -1.5%,  2.0%]
+  12. INITIAL_JOBLESS_CLAIMS  | RIBUAN (K) | pol -1 | std 12.0 | [  100K, 1500K]
+
+  [PERTUMBUHAN & KONSUMSI — Polaritas +1]
+  13. CORE_RETAIL_SALES_MOM   | PERSEN (%) | std 0.35 | batas wajar [ -5.0%,  5.0%]
+  14. RETAIL_SALES_MOM        | PERSEN (%) | std 0.40 | batas wajar [ -6.0%,  6.0%]
+  15. GDP_QOQ                 | PERSEN (%) | std 0.30 | batas wajar [-10.0%, 12.0%]
+  16. ISM_MFG_PMI             | INDEKS     | std 1.20 | batas wajar [  30.0,  75.0]
+  17. ISM_SERVICES_PMI        | INDEKS     | std 1.50 | batas wajar [  30.0,  75.0]
+
+B. 9 Paket Rilis Resmi (serta alias pendek untuk CLI):
+  1. CPI_BUNDLE                     (alias: cpi)     : Core MoM 55%, Head MoM 20%,
+                                                       Core YoY 15%, Head YoY 10%
+                                                       | Revisi pada CORE_CPI_MOM
+  2. PPI_BUNDLE                     (alias: ppi)     : Core PPI 70%, Head PPI 30%
+                                                       | Revisi pada CORE_PPI_MOM
+  3. PCE_BUNDLE                     (alias: pce)     : Core PCE 70%, Head PCE 30%
+                                                       | Revisi pada CORE_PCE_MOM
+  4. RETAIL_SALES_BUNDLE            (alias: retail)  : Core 65%, Headline 35%
+                                                       | Revisi pada CORE_RETAIL_SALES_MOM
+  5. NFP_BUNDLE                     (alias: nfp)     : NFP 50%, Unemp 33%, AHE 17%
+                                                       | Revisi pada NFP
+  6. GDP_QOQ_RELEASE                (alias: gdp)     : GDP q/q 100%
+  7. ISM_MFG_PMI_RELEASE            (alias: ism_mfg) : ISM Mfg PMI 100%
+  8. ISM_SERVICES_PMI_RELEASE       (alias: ism_services): ISM Services PMI 100%
+  9. INITIAL_JOBLESS_CLAIMS_RELEASE (alias: claims)  : Jobless Claims 100%
+  10. Mode Indikator Tunggal Bebas                   : Pilih 1 indikator mana saja
+                                                       dengan bobot otomatis 100%.
+
+--------------------------------------------------------------------------------
+FITUR 2 — MULTI-PROVIDER KALENDER EKONOMI & CACHE ANTI-BLOKIR
+--------------------------------------------------------------------------------
+1. BiquoteProvider (Default — 100% GRATIS, Tanpa Daftar & Tanpa API Key):
+   - Mengambil jadwal US (limit=500) beserta actual, forecast, previous, dan
+     revisedPrevious langsung dari API Biquote.
+   - Cache lokal 10 menit di cache/biquote_calendar.json; bila error/429 jatuh
+     ke cache lama atau otomatis fallback ke ForexFactory.
+   - Mendukung --schedule, prefill --manual, dan auto-polling live --poll.
+2. ForexFactoryProvider (100% GRATIS, Tanpa API Key — Cadangan):
+   - Feed mingguan nfs.faireconomy.media dengan cache disk 20 menit di
+     cache/ff_calendar.json + fallback cache lama saat HTTP 429 (tidak pernah crash).
+3. FinnhubProvider & TradingEconomicsProvider (Opsional Berbayar):
+   - Adapter siap pakai bila Anda suatu saat memakai paket berbayar.
+   - Jika terkena HTTP 401/403/410/429 atau timeout, langsung beralih mulus ke
+     Mode Input Manual Cepat.
+4. ManualCalendarProvider:
+   - Mode offline penuh tanpa panggilan internet.
+5. Disambiguasi Judul Akurat:
+   - Mencocokkan judul secara presisi (persis dulu -> pola terpanjang ->
+     exclude_substrings) agar "Core CPI m/m" tidak tertukar dengan "CPI m/m",
+     dan sub-seri pengganggu (Private Nonfarm Payrolls, U6 Unemployment Rate,
+     Cleveland Fed Median CPI, Core CPI n.s.a., Real PCE, Initial Jobless Claims
+     4-Week Average) diabaikan otomatis.
+6. Deteksi Berita Serentak (Concurrent High-Impact Grouping):
+   - Mengelompokkan berita USD pada detik rilis yang sama. Bila ada lebih dari
+     1 paket berbeda atau berita berdampak tinggi lain keluar serentak (misal
+     PPI + Jobless Claims pada 20:30 WIB), sistem memberi tanda [SERENTAK] dan
+     meneruskan peringatannya hingga ke dashboard dan Telegram.
+
+--------------------------------------------------------------------------------
+FITUR 3 — MENU UTAMA INTERAKTIF, 1-ENTER ARMED, & CLI LENGKAP
+--------------------------------------------------------------------------------
+A. Launcher Satu Klik (jalankan.bat) & Menu Utama Interaktif (python main.py):
+   Cukup dobel-klik jalankan.bat atau ketik ".\jalankan.bat" di terminal untuk
+   membuka menu bernomor:
+     [1] Input Cepat Manual    — Prefill otomatis -> 1 layar ringkasan -> 1x Enter
+                                 langsung SIAP TEMBAK (ARMED). Setelah hasil keluar,
+                                 tersedia tombol [r] untuk koreksi typo seketika.
+     [2] Jadwal Berita USD     — Tampilan tabel 6 kolom rapi (Waktu WIB/ET, Berita,
+                                 Dampak, Aktual, Fcst/Prev, Paket) tanpa terpotong.
+     [3] Auto-Poll Otomatis    — Memantau data aktual live tiap 2 detik (T-10d s/d
+                                 T+60d) dengan proteksi anti-berita-basi dan
+                                 konfirmasi jika jadwal masih > 30 menit lagi.
+     [4] Ubah Regime / Pengali — Ganti Regime & Pengali sesi aktif tanpa edit .env.
+     [5] Tes Kirim Telegram    — Uji koneksi bot dan chat ID Anda.
+     [6] Toggle Mode Latihan   — Mengaktifkan/mematikan Dry-Run (aman untuk latihan).
+     [0] Keluar.
+
+B. Flag CLI Lengkap (untuk pengguna cepat / otomasi / VPS):
+   --schedule       : Tampilkan jadwal berita USD minggu ini.
+   --manual         : Masuk langsung ke Mode Input Cepat Manual.
+   --poll           : Jalankan Auto-Poll live dengan fallback manual otomatis.
+   --test-telegram  : Kirim pesan tes ke Telegram.
+   --dry-run        : Mode latihan (blokir Telegram live & CSV produksi).
+   --bundle <NAMA>  : Pilih paket langsung (mis. ppi, cpi, nfp, retail, PPI_BUNDLE).
+   --regime <NAMA>  : Override MARKET_REGIME (NORMAL/HAWKISH_FED/DOVISH_FED/GEOPOLITICAL_RISK).
+   --multiplier <X> : Override MACRO_MULTIPLIER (0.5 s/d 2.0; mendukung koma "1,5").
+   --log-path <P>   : Simpan CSV ke file kustom (diizinkan meski --dry-run aktif).
+   --force-refresh  : Abaikan cache jadwal saat menjalankan --schedule.
+   --no-prefill     : Lewati prefill otomatis pada mode --manual.
+
+--------------------------------------------------------------------------------
+FITUR 4 — PARSER LINTAS-LOKAL & PENGAMAN TYPO (FAT-FINGER GUARDRAIL)
+--------------------------------------------------------------------------------
+- Mendukung format angka fleksibel:
+  * Persen & koma Indonesia/Eropa : "0.3%", "-0.2%", "0,3%", "-0,2%", "0.0%"
+  * Anti negative-zero            : "-0.0%" / "-0,0%" dinormalisasi ke "0.0%"
+  * Akhiran ribuan/jutaan/miliar  : "250K", "1.2M" -> 1200K, "1,2M" -> 1200K
+  * Normalisasi ribuan mentah     : "250,000" atau "250000" -> 250K (+ catatan)
+- Penolakan salah satuan:
+  Mengetik "%" pada indikator ribuan (NFP) atau "K" pada indikator persen (CPI)
+  langsung ditolak sebelum masuk perhitungan.
+- Pengaman Batas Wajar (Plausibility Guardrail):
+  Jika angka melampaui rentang wajar indikator (mis. Core PPI 9.9% di luar
+  [-2.5%, 2.5%]), sistem menahan eksekusi dan meminta konfirmasi eksplisit [y/N].
+
+--------------------------------------------------------------------------------
+FITUR 5 — KONVERSI ZONA WAKTU OTOMATIS (EST / EDT <-> WIB)
+--------------------------------------------------------------------------------
+- Memakai zoneinfo standar Python dengan database tzdata==2025.2 sehingga
+  berjalan identik di Windows, macOS, dan Linux.
+- Menyesuaikan perpindahan Daylight Saving Time (DST) AS secara otomatis:
+  * Musim dingin (EST, UTC-5) : selisih +12 jam -> 08:30 EST = 20:30 WIB.
+  * Musim panas  (EDT, UTC-4) : selisih +11 jam -> 08:30 EDT = 19:30 WIB.
+
+--------------------------------------------------------------------------------
+FITUR 6 — EKSEKUSI NON-BLOKIR, DASHBOARD RICH & TELEGRAM HTML AMAN
+--------------------------------------------------------------------------------
+Urutan eksekusi ketat saat angka masuk:
+  1. Hitung skor kuantitatif (< 1 ms).
+  2. Tampilkan Dashboard Terminal Rich berkode warna (Hijau=BUY, Merah=SELL,
+     Kuning=Konflik, Abu-abu=Tidak Entry) lengkap dengan tabel komponen,
+     ringkasan skor, peringatan risiko, dan Checklist Pra-Eksekusi:
+       [ ] Arah DXY Terkonfirmasi
+       [ ] Yield US10Y Searah
+       [ ] Spread Broker Sudah Normal
+       [ ] Penutupan Candle M5 Terverifikasi
+  3. Simpan baris ke logs/news_journal.csv. (Langkah 1-3 tuntas dalam ~5 ms).
+  4. Kirim notifikasi Telegram HTML SETELAH langkah 1-3 selesai, sehingga
+     jaringan Telegram lambat tidak pernah menunda tampilan sinyal di layar.
+
+Keamanan Telegram:
+- Menggunakan parse_mode="HTML" dengan html.escape() di seluruh teks dinamis.
+- Timeout ketat (connect=2.0 detik, read=4.0 detik) dan maksimal 1x retry hanya
+  pada gangguan jaringan/429/5xx.
+- Memverifikasi field JSON {"ok": true} dan menutup session HTTP secara bersih.
+- sanitize_secrets() menyensor TELEGRAM_BOT_TOKEN dan seluruh API key menjadi
+  [REDACTED] agar tidak pernah bocor di traceback maupun log error.
+
+--------------------------------------------------------------------------------
+FITUR 7 — IDEMPOTENSI TERLINGKUP, MODE LATIHAN & JURNAL KALIBRASI CSV
+--------------------------------------------------------------------------------
+1. Idempotensi Terlingkup (state/processed_events.json):
+   - Berlaku KETAT hanya untuk mode AUTO_POLL agar tidak terjadi alert ganda.
+   - Mode MANUAL_CLI TIDAK PERNAH diblokir deduplikasi agar koreksi typo
+     manual bisa dilakukan seketika.
+2. Proteksi Mode Latihan (dry_run=True):
+   - Memblokir pengiriman live Telegram DAN memblokir penulisan ke file
+     produksi logs/news_journal.csv (kecuali diberi --log-path berbeda).
+3. Jurnal Kalibrasi 19 Kolom (logs/news_journal.csv, encoding utf-8-sig):
+   - Otomatis membuat header dan langsung rapi dibuka di Microsoft Excel.
+   - 14 kolom terisi otomatis:
+     Timestamp_WIB, Timestamp_ET, Run_Mode, Bundle_Name, Market_Regime,
+     Macro_Multiplier, Components_JSON, Primary_Composite,
+     Revision_Contribution, Raw_Composite, Final_Composite, Magnitude,
+     Signal_Bias, Warnings.
+   - 5 kolom evaluasi pasca-rilis (diisi manual pada T+15 menit):
+     XAU_Move_1m, XAU_Move_5m, XAU_Move_15m, Max_Spread, Execution_Notes.
+
+--------------------------------------------------------------------------------
+FITUR 8 — SUITE VERIFIKASI OTOMATIS & SIMULASI VISUAL (test_simulation.py)
+--------------------------------------------------------------------------------
+Memuat 15 pengujian terotomatisasi yang dapat dijalankan kapan saja:
+  * Tes cepat via pytest      : .\.venv\Scripts\pytest.exe -v test_simulation.py
+  * Simulasi visual dashboard : .\.venv\Scripts\python.exe test_simulation.py
+
+
+================================================================================
+BAGIAN 4 — PANDUAN CEPAT PENGGUNAAN HARIAN
+================================================================================
+
+1. Pagi Hari (Cek Jadwal Minggu Ini):
+   Jalankan ".\jalankan.bat" lalu pilih [2], atau ketik:
+   .\jalankan.bat --schedule
+
+2. 2 Menit Sebelum Rilis Berita (Persiapan):
+   Jalankan ".\jalankan.bat" -> pilih [1] Input Cepat Manual -> pilih paket
+   berita (misal PPI / CPI / NFP / Retail Sales).
+   Periksa tabel ringkasan Forecast & Previous, lalu tekan [Enter] 1x untuk
+   masuk mode SIAP TEMBAK (ARMED).
+
+3. Tepat Saat Berita Rilis (T+0 detik):
+   Ketik angka Aktual (misal "0,4%" atau "250K") dan tekan [Enter] pada
+   Revisi Previous jika tidak ada revisi.
+   Dalam ~5 ms, Dashboard muncul di layar, tersimpan ke logs/news_journal.csv,
+   dan sinyal langsung terkirim ke Telegram Anda.
+
+4. Sebelum Klik BUY/SELL di Broker:
+   Wajib verifikasi 4 poin Checklist Pra-Eksekusi (DXY, US10Y, Spread, M5).
+   Jika salah ketik angka, cukup tekan [r] untuk input ulang seketika.
+
+5. T+15 Menit Setelah Rilis:
+   Buka logs/news_journal.csv di Excel lalu isi kolom XAU_Move_1m, 5m, 15m,
+   Max_Spread, dan Execution_Notes untuk kalibrasi performa strategi Anda.
+================================================================================
