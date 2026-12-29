@@ -116,6 +116,88 @@ class SignalBias(str, Enum):
     NO_TRADE = "TIDAK ENTRY (DEVIASI TIDAK SIGNIFIKAN)"
 
 
+class PreReleaseBias(str, Enum):
+    """Arah bias gabungan dari indikator pendukung pra-rilis per pilar."""
+
+    HAWKISH = "CONDONG HAWKISH USD (BEARISH XAU)"
+    DOVISH = "CONDONG DOVISH USD (BULLISH XAU)"
+    MIXED = "CAMPURAN / NETRAL"
+    UNSET = "BELUM DIISI"
+
+
+class ConfluenceTag(str, Enum):
+    """Status keselarasan antara sinyal aktual T+0 dan bias pra-rilis."""
+
+    HIGH_CONFLUENCE = "HIGH CONFLUENCE"
+    MAXIMUM_SURPRISE = "MAXIMUM SURPRISE"
+    NO_PRE_RELEASE_BIAS = "TANPA BIAS PRA-RILIS"
+
+
+@dataclass(frozen=True)
+class LeadingIndicatorSpec:
+    """Spesifikasi satu indikator pendukung pra-rilis untuk sebuah Pilar Makro."""
+
+    key: str
+    name: str
+    description: str
+    external_url: Optional[str] = None
+    external_label: Optional[str] = None
+    auto_source: Optional[str] = None  # "schedule:adp" | "journal:PPI_BUNDLE" | "journal:CPI_BUNDLE"
+
+
+@dataclass(frozen=True)
+class MacroPillarSpec:
+    """Definisi statis satu Pilar Makro (Tenaga Kerja, CPI/PPI, PCE, Pertumbuhan)."""
+
+    key: str
+    title: str
+    short_title: str
+    subtitle: str
+    accent_color: str
+    bundle_keys: tuple[str, ...]
+    leading_indicators: tuple[LeadingIndicatorSpec, ...]
+
+
+@dataclass(frozen=True)
+class TriggerThresholdMap:
+    """Peta ambang angka Aktual (Decimal eksak) untuk memicu BUY / SKIP / SELL."""
+
+    bundle_key: str
+    bundle_name: str
+    anchor_indicator_key: str
+    anchor_display_name: str
+    anchor_unit: UnitType
+    anchor_polarity: int
+    anchor_std_dev: Decimal
+    anchor_normalized_weight: Decimal
+    anchor_forecast: Decimal
+    market_regime: MarketRegime
+    regime_rule: RegimeRule
+    requested_multiplier: Decimal
+    effective_multiplier: Decimal
+    sell_operator: str  # ">=" (polaritas +1) atau "<=" (polaritas -1)
+    buy_operator: str  # "<=" (polaritas +1) atau ">=" (polaritas -1)
+    sell_trigger_actual: Decimal
+    buy_trigger_actual: Decimal
+    strong_sell_trigger_actual: Decimal
+    strong_buy_trigger_actual: Decimal
+    sell_delta: Decimal
+    buy_delta: Decimal
+    is_multi_component: bool
+    footnote: Optional[str] = None
+    warnings: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class ConfluenceEvaluation:
+    """Hasil perbandingan sinyal aktual T+0 terhadap bias pra-rilis pilar aktif."""
+
+    tag: ConfluenceTag
+    pre_release_bias: PreReleaseBias
+    message: str
+    journal_prefix: str
+
+
 @dataclass(frozen=True)
 class RegimeRule:
     """Ambang batas Hawkish/Dovish asimetris dan catatan trading per regime."""

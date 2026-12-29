@@ -50,11 +50,13 @@ from data_fetcher import (
 )
 from logger import JOURNAL_COLUMNS, JournalLogger
 from models import (
+    ConfluenceTag,
     CrossBundleStatus,
     EventCategory,
     IndicatorReading,
     MagnitudeTier,
     MarketRegime,
+    PreReleaseBias,
     RunMode,
     SignalBias,
     UnitType,
@@ -67,6 +69,8 @@ from notifier import (
 )
 from scoring_engine import (
     ScoringValidationError,
+    calculate_trigger_thresholds,
+    evaluate_confluence,
     evaluate_cross_bundle_conflict,
     evaluate_release,
 )
@@ -1570,10 +1574,292 @@ def test_vercel_readonly_filesystem_tmp_cache_and_memory_fallback() -> None:
 
 
 # ==============================================================================
+# 14. Pengujian 4-Pillar Workstation, Peta Ambang Pra-Rilis, Confluence & Holiday
+# ==============================================================================
+def test_calculate_trigger_thresholds_exact_decimal_across_all_regimes() -> None:
+    """Verifikasi exact Decimal Peta Ambang untuk polaritas +1 & -1 pada seluruh 5 regime."""
+    from config import REGIME_RULES
+
+    cases = [
+        (
+            "NFP_BUNDLE",
+            {
+                "NFP": Decimal("180"),
+                "UNEMPLOYMENT_RATE": Decimal("4.1"),
+                "AVG_HOURLY_EARNINGS_MOM": Decimal("0.3"),
+            },
+            "NFP",
+            1,
+        ),
+        (
+            "CPI_BUNDLE",
+            {
+                "CORE_CPI_MOM": Decimal("0.3"),
+                "HEADLINE_CPI_MOM": Decimal("0.2"),
+                "CORE_CPI_YOY": Decimal("3.1"),
+                "HEADLINE_CPI_YOY": Decimal("2.8"),
+            },
+            "CORE_CPI_MOM",
+            1,
+        ),
+        (
+            "INITIAL_JOBLESS_CLAIMS_RELEASE",
+            {"INITIAL_JOBLESS_CLAIMS": Decimal("215")},
+            "INITIAL_JOBLESS_CLAIMS",
+            -1,
+        ),
+    ]
+
+    for bundle_key, forecasts, anchor_key, expected_polarity in cases:
+        for regime in MarketRegime:
+            rule = REGIME_RULES[regime]
+            tmap = calculate_trigger_thresholds(
+                bundle_key,
+                forecasts,
+                regime=regime,
+                multiplier=Decimal("1.0"),
+            )
+            assert tmap.anchor_indicator_key == anchor_key
+            assert tmap.anchor_polarity == expected_polarity
+
+            if expected_polarity > 0:
+                assert tmap.sell_operator == ">="
+                assert tmap.buy_operator == "<="
+                assert tmap.sell_trigger_actual > forecasts[anchor_key]
+                assert tmap.buy_trigger_actual < forecasts[anchor_key]
+            else:
+                # Polaritas negatif (Claims): angka naik -> BUY XAUUSD, angka turun -> SELL XAUUSD
+                assert tmap.buy_operator == ">="
+                assert tmap.sell_operator == "<="
+                assert tmap.buy_trigger_actual > forecasts[anchor_key]
+                assert tmap.sell_trigger_actual < forecasts[anchor_key]
+
+            # Masukkan balik sell_trigger_actual ke evaluate_release -> wajib tembus tepat cutoff SELL
+            sell_readings = {
+                k: IndicatorReading(
+                    k,
+                    actual=tmap.sell_trigger_actual if k == anchor_key else fcst,
+                    forecast=fcst,
+                )
+                for k, fcst in forecasts.items()
+            }
+            sell_res = evaluate_release(
+                bundle_key, sell_readings, market_regime=regime, macro_multiplier=Decimal("1.0")
+            )
+            assert sell_res.signal_bias == SignalBias.BEARISH
+            assert quantize_decimal(sell_res.final_composite, 4) == quantize_decimal(
+                rule.bearish_threshold, 4
+            )
+
+            # Masukkan balik buy_trigger_actual ke evaluate_release -> wajib tembus tepat cutoff BUY
+            buy_readings = {
+                k: IndicatorReading(
+                    k,
+                    actual=tmap.buy_trigger_actual if k == anchor_key else fcst,
+                    forecast=fcst,
+                )
+                for k, fcst in forecasts.items()
+            }
+            buy_res = evaluate_release(
+                bundle_key, buy_readings, market_regime=regime, macro_multiplier=Decimal("1.0")
+            )
+            assert buy_res.signal_bias == SignalBias.BULLISH
+            assert quantize_decimal(buy_res.final_composite, 4) == quantize_decimal(
+                -rule.bullish_threshold, 4
+            )
+
+    # Uji nilai deterministik eksak: Initial Jobless Claims (Fcst 215K, sigma 12K, NORMAL +/-0.50)
+    claims_norm = calculate_trigger_thresholds(
+        "INITIAL_JOBLESS_CLAIMS_RELEASE",
+        {"INITIAL_JOBLESS_CLAIMS": Decimal("215")},
+        regime=MarketRegime.NORMAL,
+    )
+    assert claims_norm.buy_trigger_actual == Decimal("221")
+    assert claims_norm.sell_trigger_actual == Decimal("209")
+    assert claims_norm.is_multi_component is False
+    assert claims_norm.footnote is None
+
+    # Uji guardrail regime defensif pada calculate_trigger_thresholds
+    geo_guarded = calculate_trigger_thresholds(
+        "INITIAL_JOBLESS_CLAIMS_RELEASE",
+        {"INITIAL_JOBLESS_CLAIMS": Decimal("215")},
+        regime=MarketRegime.GEOPOLITICAL_RISK,
+        multiplier=Decimal("1.5"),
+        force_multiplier=False,
+    )
+    assert geo_guarded.effective_multiplier == Decimal("1.00")
+    assert len(geo_guarded.warnings) == 1
+
+
+def test_confluence_detection_high_confluence_and_maximum_surprise() -> None:
+    """Verifikasi HIGH CONFLUENCE, MAXIMUM SURPRISE, dan TANPA BIAS PRA-RILIS."""
+    high_bear = evaluate_confluence(SignalBias.BEARISH, PreReleaseBias.HAWKISH)
+    assert high_bear.tag == ConfluenceTag.HIGH_CONFLUENCE
+
+    high_bull = evaluate_confluence(SignalBias.BULLISH, PreReleaseBias.DOVISH)
+    assert high_bull.tag == ConfluenceTag.HIGH_CONFLUENCE
+
+    surprise = evaluate_confluence(SignalBias.BULLISH, PreReleaseBias.HAWKISH)
+    assert surprise.tag == ConfluenceTag.MAXIMUM_SURPRISE
+
+    no_bias = evaluate_confluence(SignalBias.BEARISH, PreReleaseBias.UNSET)
+    assert no_bias.tag == ConfluenceTag.NO_PRE_RELEASE_BIAS
+
+
+def test_api_pillars_thresholds_and_bank_holiday_all_day_label() -> None:
+    """Verifikasi GET /api/pillars, POST /api/thresholds, confluence /api/score & All Day Holiday."""
+    client = TestClient(fastapi_app)
+
+    # 1. GET /api/pillars mencakup seluruh 4 pilar & seluruh 9 paket resmi
+    pillars_resp = client.get("/api/pillars")
+    assert pillars_resp.status_code == 200
+    pillars_data = pillars_resp.json()
+    pillars = pillars_data["pillars"]
+    assert [p["key"] for p in pillars] == ["LABOR", "CPI_PPI", "PCE", "GROWTH"]
+
+    covered = set()
+    for p in pillars:
+        assert p["accent_color"].startswith("#")
+        assert len(p["leading_indicators"]) >= 3
+        covered.update(p["bundle_keys"])
+    assert covered == set(RELEASE_BUNDLES.keys())
+
+    # Pastikan link eksternal Fed Nowcast & GDPNow terpasang
+    by_pillar = {p["key"]: p for p in pillars}
+    assert any(
+        "clevelandfed.org" in (li["external_url"] or "")
+        for li in by_pillar["CPI_PPI"]["leading_indicators"]
+    )
+    assert any(
+        "atlantafed.org" in (li["external_url"] or "")
+        for li in by_pillar["GROWTH"]["leading_indicators"]
+    )
+
+    # 2. POST /api/thresholds (format koma Indonesia & polaritas negatif)
+    cpi_th = client.post(
+        "/api/thresholds",
+        json={
+            "bundle_key": "CPI_BUNDLE",
+            "forecasts": {
+                "CORE_CPI_MOM": "0,3%",
+                "HEADLINE_CPI_MOM": "0,2%",
+                "CORE_CPI_YOY": "3,1%",
+                "HEADLINE_CPI_YOY": "2,8%",
+            },
+            "market_regime": "NORMAL",
+            "macro_multiplier": "1,0",
+        },
+    )
+    assert cpi_th.status_code == 200
+    cpi_json = cpi_th.json()
+    assert cpi_json["anchor_indicator_key"] == "CORE_CPI_MOM"
+    assert cpi_json["sell_operator"] == ">="
+    assert cpi_json["buy_operator"] == "<="
+    assert cpi_json["footnote"] is not None
+
+    claims_th = client.post(
+        "/api/thresholds",
+        json={
+            "bundle_key": "INITIAL_JOBLESS_CLAIMS_RELEASE",
+            "forecasts": {"INITIAL_JOBLESS_CLAIMS": "215K"},
+            "market_regime": "NORMAL",
+            "macro_multiplier": "1.0",
+        },
+    )
+    assert claims_th.status_code == 200
+    claims_json = claims_th.json()
+    assert Decimal(claims_json["buy_trigger_actual"]) == Decimal("221")
+    assert Decimal(claims_json["sell_trigger_actual"]) == Decimal("209")
+    assert claims_json["buy_label"] == "Aktual >= 221K"
+    assert claims_json["sell_label"] == "Aktual <= 209K"
+
+    # Validasi error saat anchor forecast kosong / regime invalid
+    bad_th = client.post(
+        "/api/thresholds",
+        json={"bundle_key": "NFP_BUNDLE", "forecasts": {"UNEMPLOYMENT_RATE": "4.1%"}},
+    )
+    assert bad_th.status_code == 400
+
+    # 3. POST /api/score menyertakan confluence & mengisi Execution_Notes otomatis
+    conf_resp = client.post(
+        "/api/score",
+        json={
+            "bundle_key": "PPI_BUNDLE",
+            "readings": {"CORE_PPI_MOM": {"actual": "0.4%", "forecast": "0.2%"}},
+            "market_regime": "NORMAL",
+            "pre_release_bias": "HAWKISH",
+        },
+    )
+    assert conf_resp.status_code == 200
+    primary = conf_resp.json()["primary_result"]
+    assert primary["confluence"]["tag"] == "HIGH CONFLUENCE"
+    assert "HIGH CONFLUENCE" in primary["journal_row"]["Execution_Notes"]
+
+    # 4. BANK_HOLIDAY tampil sebagai "Sepanjang Hari (All Day)" di provider & /api/schedule/usd
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        tmp = Path(tmp_dir)
+        bq = BiquoteProvider(tmp / "bq.json")
+        ff = ForexFactoryProvider(tmp / "ff.json")
+
+        bq_events, _ = bq._parse_rows(
+            [
+                {
+                    "id": "hol-nyd",
+                    "time": "2027-01-01T00:00:00Z",
+                    "countryCode": "US",
+                    "currency": "USD",
+                    "name": "New Year's Day",
+                    "importance": "holiday",
+                    "type": "holiday",
+                }
+            ]
+        )
+        assert len(bq_events) == 1
+        assert bq_events[0].category == EventCategory.BANK_HOLIDAY
+        assert bq_events[0].timestamp_wib == "Sepanjang Hari (All Day)"
+        assert bq_events[0].timestamp_et == "Sepanjang Hari (All Day)"
+
+        ff_events, _ = ff._parse_ff_events(
+            [
+                {
+                    "title": "Bank Holiday",
+                    "country": "USD",
+                    "date": "2027-01-01T00:00:00-05:00",
+                    "impact": "Holiday",
+                }
+            ]
+        )
+        assert len(ff_events) == 1
+        assert ff_events[0].timestamp_wib == "Sepanjang Hari (All Day)"
+        assert ff_events[0].timestamp_et == "Sepanjang Hari (All Day)"
+
+        from data_fetcher import group_events_by_timestamp
+        from models import ScheduleFetchResult
+
+        mock_sched = ScheduleFetchResult(
+            provider="biquote+forexfactory",
+            events=bq_events,
+            groups=group_events_by_timestamp(bq_events),
+            from_cache=True,
+            is_stale_cache=False,
+            fetched_at_utc=datetime(2026, 12, 30, 12, 0, tzinfo=TZ_UTC),
+            bank_holidays=bq_events,
+        )
+        with patch("api.index.fetch_enriched_schedule", return_value=mock_sched):
+            sched_resp = client.get("/api/schedule/usd")
+            assert sched_resp.status_code == 200
+            evts = sched_resp.json()["events"]
+            assert len(evts) == 1
+            assert evts[0]["is_all_day"] is True
+            assert evts[0]["timestamp_wib"] == "Sepanjang Hari (All Day)"
+            assert evts[0]["timestamp_et"] == "Sepanjang Hari (All Day)"
+
+
+# ==============================================================================
 # Runner Simulasi Visual Interaktif (`python test_simulation.py`)
 # ==============================================================================
 def run_visual_simulation() -> int:
-    """Jalankan seluruh 25 suite verifikasi dan tampilkan contoh dashboard Bahasa Indonesia."""
+    """Jalankan seluruh 28 suite verifikasi dan tampilkan contoh dashboard Bahasa Indonesia."""
     console = Console()
     console.print(Rule("[bold cyan]Sistem Analisis Berita XAUUSD — Verifikasi & Simulasi[/bold cyan]"))
 
@@ -1602,12 +1888,15 @@ def run_visual_simulation() -> int:
     test_non_usd_radar_currency_mapping_and_filters()
     test_fastapi_endpoints_and_pin_enforcement()
     test_vercel_readonly_filesystem_tmp_cache_and_memory_fallback()
+    test_calculate_trigger_thresholds_exact_decimal_across_all_regimes()
+    test_confluence_detection_high_confluence_and_maximum_surprise()
+    test_api_pillars_thresholds_and_bank_holiday_all_day_label()
 
     ppi_bull, ppi_bear, ppi_conflict = _evaluate_ppi_scenarios()
     nfp_conflict, nfp_soft_div, _ = _evaluate_nfp_conflict_scenarios()
     geo_pos, geo_neg = _evaluate_regime_asymmetry_scenarios()
 
-    console.print("[bold green]SELURUH 25 SUITE VERIFIKASI LOLOS TANPA ERROR.[/bold green]\n")
+    console.print("[bold green]SELURUH 28 SUITE VERIFIKASI LOLOS TANPA ERROR.[/bold green]\n")
 
     showcase = [
         ("Skenario 1A: PPI AS — Bullish XAUUSD (BUY)", ppi_bull),

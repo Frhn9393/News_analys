@@ -218,10 +218,13 @@ def _render_schedule(
             fcst_disp = evt.forecast_raw or "-"
             prev_disp = evt.previous_raw or "-"
             fcst_prev = f"{fcst_disp} / {prev_disp}"
-            waktu_cell = (
-                f"{_format_compact_wib(evt.timestamp_utc)} WIB\n"
-                f"[dim cyan]{_format_compact_et(evt.timestamp_utc)}[/dim cyan]"
-            )
+            if evt.category == EventCategory.BANK_HOLIDAY:
+                waktu_cell = "Sepanjang Hari\n[dim cyan](All Day)[/dim cyan]"
+            else:
+                waktu_cell = (
+                    f"{_format_compact_wib(evt.timestamp_utc)} WIB\n"
+                    f"[dim cyan]{_format_compact_et(evt.timestamp_utc)}[/dim cyan]"
+                )
 
             table.add_row(
                 waktu_cell,

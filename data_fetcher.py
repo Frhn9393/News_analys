@@ -61,6 +61,7 @@ USER_AGENT: str = "XAUUSD-News-Analyzer/1.0 (Quantitative Economic Calendar Clie
 PROVIDER_TIMEOUT: tuple[float, float] = (5.0, 10.0)
 POLL_HTTP_TIMEOUT: tuple[float, float] = (3.0, 5.0)
 ENRICH_MATCH_TOLERANCE_SECONDS: int = 5 * 60  # Toleransi pencocokan +/- 5 menit
+BANK_HOLIDAY_TIME_LABEL: str = "Sepanjang Hari (All Day)"
 
 _WHITESPACE_RE = re.compile(r"\s+")
 
@@ -672,6 +673,7 @@ class BiquoteProvider(BaseCalendarProvider):
             prev_raw_val = row.get("previous")
             rev_prev_raw_val = row.get("revisedPrevious")
 
+            is_holiday = category == EventCategory.BANK_HOLIDAY
             event_id = str(row.get("id") or f"biquote:{ts_utc.strftime('%Y%m%dT%H%M')}:{idx}")
             evt = CalendarEvent(
                 event_id=event_id,
@@ -679,8 +681,8 @@ class BiquoteProvider(BaseCalendarProvider):
                 country=curr,
                 impact=importance,
                 timestamp_utc=ts_utc,
-                timestamp_et=format_et(ts_utc),
-                timestamp_wib=format_wib(ts_utc),
+                timestamp_et=BANK_HOLIDAY_TIME_LABEL if is_holiday else format_et(ts_utc),
+                timestamp_wib=BANK_HOLIDAY_TIME_LABEL if is_holiday else format_wib(ts_utc),
                 forecast_raw=self._format_raw_display(forecast_raw_val, unit_str, mult_str),
                 previous_raw=self._format_raw_display(prev_raw_val, unit_str, mult_str),
                 actual_raw=self._format_raw_display(actual_raw_val, unit_str, mult_str),
@@ -1010,6 +1012,7 @@ class ForexFactoryProvider(BaseCalendarProvider):
             previous_raw = str(row.get("previous", "") or "").strip()
             actual_raw = str(row.get("actual", "") or "").strip()
 
+            is_holiday = category == EventCategory.BANK_HOLIDAY
             event_id = f"ff:{ts_utc.strftime('%Y%m%dT%H%M')}:{idx}:{curr}:{_normalize_title(title)}"
             evt = CalendarEvent(
                 event_id=event_id,
@@ -1017,8 +1020,8 @@ class ForexFactoryProvider(BaseCalendarProvider):
                 country=curr,
                 impact=impact or "Unknown",
                 timestamp_utc=ts_utc,
-                timestamp_et=format_et(ts_utc),
-                timestamp_wib=format_wib(ts_utc),
+                timestamp_et=BANK_HOLIDAY_TIME_LABEL if is_holiday else format_et(ts_utc),
+                timestamp_wib=BANK_HOLIDAY_TIME_LABEL if is_holiday else format_wib(ts_utc),
                 forecast_raw=forecast_raw,
                 previous_raw=previous_raw,
                 actual_raw=actual_raw,

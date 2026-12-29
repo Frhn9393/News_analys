@@ -25,16 +25,20 @@ from config import (
     validate_macro_multiplier,
 )
 from models import (
+    ConfluenceEvaluation,
+    ConfluenceTag,
     CrossBundleEvaluation,
     CrossBundleStatus,
     IndicatorReading,
     MagnitudeTier,
     MarketRegime,
+    PreReleaseBias,
     ReleaseBundleSpec,
     RunMode,
     ScoredComponent,
     ScoringResult,
     SignalBias,
+    TriggerThresholdMap,
 )
 from utils import (
     format_et,
@@ -525,3 +529,225 @@ def evaluate_cross_bundle_conflict(
 
 # Alias kompatibilitas untuk evaluasi paket serentak lintas-modul/API
 evaluate_simultaneous_bundles = evaluate_cross_bundle_conflict
+
+
+def _nudge_decimal_to_meet_cutoff(
+    candidate_actual: Decimal,
+    *,
+    forecast: Decimal,
+    sigma: Decimal,
+    polarity: int,
+    norm_weight: Decimal,
+    multiplier: Decimal,
+    target_score: Decimal,
+    is_sell_side: bool,
+) -> Decimal:
+    """Pastikan pembagian Decimal berulang (mis. /0.58) tetap memenuhi batas tepat saat diuji balik."""
+    pol_dec = Decimal(polarity)
+
+    def _compute_score(val: Decimal) -> Decimal:
+        raw_z = pol_dec * (val - forecast) / sigma
+        z_clipped = _clip_decimal(raw_z, -Z_SCORE_CAP, Z_SCORE_CAP)
+        return norm_weight * z_clipped * multiplier
+
+    adjusted = candidate_actual
+    for _ in range(4):
+        score = _compute_score(adjusted)
+        if is_sell_side:
+            if score >= target_score:
+                return adjusted
+            adjusted = adjusted.next_plus() if polarity > 0 else adjusted.next_minus()
+        else:
+            if score <= target_score:
+                return adjusted
+            adjusted = adjusted.next_minus() if polarity > 0 else adjusted.next_plus()
+    return adjusted
+
+
+def calculate_trigger_thresholds(
+    bundle_or_key: str | ReleaseBundleSpec,
+    forecasts: Mapping[str, Optional[Decimal]],
+    regime: MarketRegime = MarketRegime.NORMAL,
+    multiplier: Decimal = MACRO_MULTIPLIER_DEFAULT,
+    *,
+    force_multiplier: bool = False,
+) -> TriggerThresholdMap:
+    """Hitung angka Aktual (Decimal murni) untuk memicu BUY / ZONA NETRAL / SELL (dan KUAT).
+
+    Asumsi: revisi = 0 dan seluruh komponen sekunder berada tepat di angka Forecast.
+    Menggunakan indikator jangkar utama paket (`bundle.primary_revision_indicator`)
+    dengan bobot ternormalisasi `w'_a` berdasarkan komponen yang memiliki Forecast.
+    """
+    bundle = (
+        bundle_or_key
+        if isinstance(bundle_or_key, ReleaseBundleSpec)
+        else resolve_bundle(bundle_or_key)
+    )
+    if regime not in REGIME_RULES:
+        raise ScoringValidationError(f"Regime pasar tidak didukung: {regime}")
+
+    try:
+        validated_mult, _ = validate_macro_multiplier(multiplier, clamp=False)
+    except ValueError as exc:
+        raise ScoringValidationError(str(exc)) from exc
+
+    warnings_list: list[str] = []
+    effective_mult = validated_mult
+    if regime in DEFENSIVE_REGIMES and validated_mult > Decimal("1.00"):
+        if not force_multiplier:
+            effective_mult = Decimal("1.00")
+            warnings_list.append(
+                f"Pengali {quantize_decimal(validated_mult, 2)}x dibatasi ke 1.00x pada regime defensif {regime.value}."
+            )
+        else:
+            warnings_list.append(
+                f"Pengali {quantize_decimal(validated_mult, 2)}x dipaksakan pada regime defensif {regime.value}."
+            )
+
+    normalized_forecasts: dict[str, Optional[Decimal]] = {
+        k.strip().upper(): v for k, v in forecasts.items()
+    }
+    anchor_key = bundle.primary_revision_indicator
+    anchor_forecast = normalized_forecasts.get(anchor_key)
+    if anchor_forecast is None:
+        raise ScoringValidationError(
+            f"Forecast indikator utama '{INDICATORS[anchor_key].display_name}' wajib diisi "
+            f"untuk menghitung Peta Ambang Pra-Rilis."
+        )
+
+    active_keys = [
+        k for k in bundle.weights if normalized_forecasts.get(k) is not None
+    ]
+    norm_weights = _normalize_active_weights(bundle, active_keys)
+    w_anchor = norm_weights[anchor_key]
+
+    spec = INDICATORS[anchor_key]
+    sigma = spec.historical_std_dev
+    polarity = spec.polarity
+    pol_dec = Decimal(polarity)
+    rule = REGIME_RULES[regime]
+
+    theta_sell = rule.bearish_threshold  # > 0
+    theta_buy = -rule.bullish_threshold  # < 0
+    theta_strong_sell = max(MAGNITUDE_STRONG_MIN, theta_sell)
+    theta_strong_buy = -max(MAGNITUDE_STRONG_MIN, rule.bullish_threshold)
+
+    denom = pol_dec * w_anchor * effective_mult
+    delta_sell = (theta_sell * sigma) / denom
+    delta_buy = (theta_buy * sigma) / denom
+    delta_strong_sell = (theta_strong_sell * sigma) / denom
+    delta_strong_buy = (theta_strong_buy * sigma) / denom
+
+    sell_actual = _nudge_decimal_to_meet_cutoff(
+        anchor_forecast + delta_sell,
+        forecast=anchor_forecast,
+        sigma=sigma,
+        polarity=polarity,
+        norm_weight=w_anchor,
+        multiplier=effective_mult,
+        target_score=theta_sell,
+        is_sell_side=True,
+    )
+    buy_actual = _nudge_decimal_to_meet_cutoff(
+        anchor_forecast + delta_buy,
+        forecast=anchor_forecast,
+        sigma=sigma,
+        polarity=polarity,
+        norm_weight=w_anchor,
+        multiplier=effective_mult,
+        target_score=theta_buy,
+        is_sell_side=False,
+    )
+    strong_sell_actual = _nudge_decimal_to_meet_cutoff(
+        anchor_forecast + delta_strong_sell,
+        forecast=anchor_forecast,
+        sigma=sigma,
+        polarity=polarity,
+        norm_weight=w_anchor,
+        multiplier=effective_mult,
+        target_score=theta_strong_sell,
+        is_sell_side=True,
+    )
+    strong_buy_actual = _nudge_decimal_to_meet_cutoff(
+        anchor_forecast + delta_strong_buy,
+        forecast=anchor_forecast,
+        sigma=sigma,
+        polarity=polarity,
+        norm_weight=w_anchor,
+        multiplier=effective_mult,
+        target_score=theta_strong_buy,
+        is_sell_side=False,
+    )
+
+    sell_operator = ">=" if polarity > 0 else "<="
+    buy_operator = "<=" if polarity > 0 else ">="
+    is_multi = len(bundle.weights) > 1
+    footnote = (
+        "Estimasi pemicu indikator utama dengan asumsi komponen lain sesuai Forecast & tanpa revisi."
+        if is_multi
+        else None
+    )
+
+    return TriggerThresholdMap(
+        bundle_key=bundle.key,
+        bundle_name=bundle.display_name,
+        anchor_indicator_key=anchor_key,
+        anchor_display_name=spec.display_name,
+        anchor_unit=spec.canonical_unit,
+        anchor_polarity=polarity,
+        anchor_std_dev=sigma,
+        anchor_normalized_weight=w_anchor,
+        anchor_forecast=anchor_forecast,
+        market_regime=regime,
+        regime_rule=rule,
+        requested_multiplier=validated_mult,
+        effective_multiplier=effective_mult,
+        sell_operator=sell_operator,
+        buy_operator=buy_operator,
+        sell_trigger_actual=sell_actual,
+        buy_trigger_actual=buy_actual,
+        strong_sell_trigger_actual=strong_sell_actual,
+        strong_buy_trigger_actual=strong_buy_actual,
+        sell_delta=sell_actual - anchor_forecast,
+        buy_delta=buy_actual - anchor_forecast,
+        is_multi_component=is_multi,
+        footnote=footnote,
+        warnings=tuple(warnings_list),
+    )
+
+
+def evaluate_confluence(
+    signal_bias: SignalBias,
+    pre_release_bias: PreReleaseBias,
+) -> ConfluenceEvaluation:
+    """Bandingkan sinyal valid T+0 dengan bias indikator pendukung pra-rilis."""
+    if signal_bias not in (SignalBias.BULLISH, SignalBias.BEARISH) or pre_release_bias in (
+        PreReleaseBias.UNSET,
+        PreReleaseBias.MIXED,
+    ):
+        return ConfluenceEvaluation(
+            tag=ConfluenceTag.NO_PRE_RELEASE_BIAS,
+            pre_release_bias=pre_release_bias,
+            message="Belum ada bias pra-rilis searah/berlawanan atau sinyal aktual tidak valid untuk dibandingkan.",
+            journal_prefix=f"[Pra-Rilis: {pre_release_bias.value} | {ConfluenceTag.NO_PRE_RELEASE_BIAS.value}]",
+        )
+
+    is_aligned = (
+        signal_bias == SignalBias.BEARISH and pre_release_bias == PreReleaseBias.HAWKISH
+    ) or (
+        signal_bias == SignalBias.BULLISH and pre_release_bias == PreReleaseBias.DOVISH
+    )
+    if is_aligned:
+        return ConfluenceEvaluation(
+            tag=ConfluenceTag.HIGH_CONFLUENCE,
+            pre_release_bias=pre_release_bias,
+            message="Sinyal aktual searah data pendukung pra-rilis — probabilitas tinggi.",
+            journal_prefix=f"[Pra-Rilis: {pre_release_bias.value} | {ConfluenceTag.HIGH_CONFLUENCE.value}]",
+        )
+
+    return ConfluenceEvaluation(
+        tag=ConfluenceTag.MAXIMUM_SURPRISE,
+        pre_release_bias=pre_release_bias,
+        message="Data aktual membalikkan ekspektasi pasar — potensi pergerakan eksplosif, ikuti arah aktual.",
+        journal_prefix=f"[Pra-Rilis: {pre_release_bias.value} | {ConfluenceTag.MAXIMUM_SURPRISE.value}]",
+    )

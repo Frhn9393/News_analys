@@ -18,9 +18,12 @@ from pydantic import BaseModel, Field
 
 from config import (
     BUNDLE_SHORT_LABELS,
+    BUNDLE_TO_PILLAR,
     DEFENSIVE_REGIMES,
     INDICATORS,
+    MACRO_PILLARS,
     NON_USD_RADAR_CURRENCIES,
+    ORDERED_PILLAR_KEYS,
     PRE_EXECUTION_CHECKLIST,
     REGIME_RULES,
     RELEASE_BUNDLES,
@@ -42,10 +45,13 @@ from models import (
     EventCategory,
     IndicatorReading,
     MarketRegime,
+    PreReleaseBias,
     ReleaseBundleSpec,
     RunMode,
     ScoringResult,
     SignalBias,
+    TriggerThresholdMap,
+    UnitType,
 )
 from notifier import (
     TelegramNotifier,
@@ -54,6 +60,8 @@ from notifier import (
 )
 from scoring_engine import (
     ScoringValidationError,
+    calculate_trigger_thresholds,
+    evaluate_confluence,
     evaluate_release,
     evaluate_simultaneous_bundles,
 )
@@ -71,7 +79,7 @@ from utils import (
     to_et,
 )
 
-APP_VERSION: str = "2.0.0"
+APP_VERSION: str = "2.1.0"
 
 ORDERED_BUNDLE_KEYS: tuple[str, ...] = (
     "CPI_BUNDLE",
@@ -127,7 +135,18 @@ class ScoreRequest(BaseModel):
     dry_run: bool = False
     allow_implausible: bool = False
     save_local_journal: bool = False
+    pre_release_bias: Optional[str] = None
     extra_warnings: list[str] = Field(default_factory=list)
+
+
+class ThresholdRequest(BaseModel):
+    """Permintaan kalkulasi Peta Ambang Pra-Rilis (Decimal eksak)."""
+
+    bundle_key: str
+    forecasts: dict[str, Optional[str | int | float]]
+    market_regime: str = MarketRegime.NORMAL.value
+    macro_multiplier: str = "1.0"
+    force_multiplier: bool = False
 
 
 class TelegramNotifyRequest(BaseModel):
@@ -170,10 +189,122 @@ def _signal_tone(bias: SignalBias) -> str:
     return "gray"
 
 
+def _serialize_bundle_spec(b: ReleaseBundleSpec) -> dict[str, Any]:
+    """Serialisasi satu ReleaseBundleSpec menjadi dict JSON lengkap."""
+    comps = []
+    for ind_key, weight in b.weights.items():
+        spec = INDICATORS[ind_key]
+        comps.append(
+            {
+                "indicator_key": spec.key,
+                "display_name": spec.display_name,
+                "category": spec.category,
+                "unit": spec.canonical_unit.value,
+                "historical_std_dev": str(spec.historical_std_dev),
+                "polarity": spec.polarity,
+                "plausible_min": str(spec.plausible_min),
+                "plausible_max": str(spec.plausible_max),
+                "weight": str(weight),
+                "weight_pct": int(weight * Decimal("100")),
+                "is_revision_indicator": ind_key == b.primary_revision_indicator,
+            }
+        )
+    return {
+        "key": b.key,
+        "display_name": b.display_name,
+        "short_label": BUNDLE_SHORT_LABELS.get(b.key, b.key),
+        "pillar_key": BUNDLE_TO_PILLAR.get(b.key),
+        "is_single_release": b.is_single_release,
+        "primary_revision_indicator": b.primary_revision_indicator,
+        "revision_weight": str(b.revision_weight),
+        "revision_contribution_cap": str(b.revision_contribution_cap),
+        "revision_hard_conflict_z": (
+            str(b.revision_hard_conflict_z)
+            if b.revision_hard_conflict_z is not None
+            else None
+        ),
+        "components": comps,
+    }
+
+
+def _format_threshold_display(value: Decimal, unit: UnitType) -> str:
+    """Format nilai ambang pemicu secara bersih (2 desimal untuk %/INDEX, 1 desimal untuk K)."""
+    places = 1 if unit == UnitType.THOUSANDS else 2
+    rounded = quantize_decimal(value, places=places)
+    return format_indicator_value(rounded, unit)
+
+
+def _serialize_threshold_map(tmap: TriggerThresholdMap) -> dict[str, Any]:
+    """Serialisasi TriggerThresholdMap menjadi JSON presisi (Decimal eksak + label UI)."""
+    fcst_disp = _format_threshold_display(tmap.anchor_forecast, tmap.anchor_unit)
+    sell_disp = _format_threshold_display(tmap.sell_trigger_actual, tmap.anchor_unit)
+    buy_disp = _format_threshold_display(tmap.buy_trigger_actual, tmap.anchor_unit)
+    strong_sell_disp = _format_threshold_display(tmap.strong_sell_trigger_actual, tmap.anchor_unit)
+    strong_buy_disp = _format_threshold_display(tmap.strong_buy_trigger_actual, tmap.anchor_unit)
+
+    low_neutral, high_neutral = (
+        (buy_disp, sell_disp) if tmap.anchor_polarity > 0 else (sell_disp, buy_disp)
+    )
+
+    return {
+        "bundle_key": tmap.bundle_key,
+        "bundle_name": tmap.bundle_name,
+        "anchor_indicator_key": tmap.anchor_indicator_key,
+        "anchor_display_name": tmap.anchor_display_name,
+        "anchor_unit": tmap.anchor_unit.value,
+        "anchor_polarity": tmap.anchor_polarity,
+        "anchor_std_dev": str(tmap.anchor_std_dev),
+        "anchor_normalized_weight": serialize_decimal(tmap.anchor_normalized_weight, places=4),
+        "anchor_forecast": serialize_decimal(tmap.anchor_forecast),
+        "anchor_forecast_display": fcst_disp,
+        "market_regime": tmap.market_regime.value,
+        "market_regime_label": tmap.market_regime.label_id,
+        "bearish_threshold": str(tmap.regime_rule.bearish_threshold),
+        "bullish_threshold": str(tmap.regime_rule.bullish_threshold),
+        "requested_multiplier": serialize_decimal(tmap.requested_multiplier, places=2),
+        "effective_multiplier": serialize_decimal(tmap.effective_multiplier, places=2),
+        "sell_operator": tmap.sell_operator,
+        "buy_operator": tmap.buy_operator,
+        "sell_trigger_actual": serialize_decimal(tmap.sell_trigger_actual),
+        "buy_trigger_actual": serialize_decimal(tmap.buy_trigger_actual),
+        "strong_sell_trigger_actual": serialize_decimal(tmap.strong_sell_trigger_actual),
+        "strong_buy_trigger_actual": serialize_decimal(tmap.strong_buy_trigger_actual),
+        "sell_trigger_display": sell_disp,
+        "buy_trigger_display": buy_disp,
+        "strong_sell_trigger_display": strong_sell_disp,
+        "strong_buy_trigger_display": strong_buy_disp,
+        "sell_label": f"Aktual {tmap.sell_operator} {sell_disp}",
+        "buy_label": f"Aktual {tmap.buy_operator} {buy_disp}",
+        "strong_sell_label": f"Kuat {tmap.sell_operator} {strong_sell_disp}",
+        "strong_buy_label": f"Kuat {tmap.buy_operator} {strong_buy_disp}",
+        "neutral_range_label": f"{low_neutral} s/d {high_neutral}",
+        "sell_delta": serialize_decimal(tmap.sell_delta),
+        "buy_delta": serialize_decimal(tmap.buy_delta),
+        "is_multi_component": tmap.is_multi_component,
+        "footnote": tmap.footnote,
+        "warnings": list(tmap.warnings),
+    }
+
+
+def _parse_pre_release_bias(raw: Optional[str]) -> PreReleaseBias:
+    """Parse bias pra-rilis opsional ('HAWKISH' | 'DOVISH' | 'MIXED' | 'UNSET')."""
+    if not raw or not raw.strip():
+        return PreReleaseBias.UNSET
+    cleaned = raw.strip().upper()
+    if cleaned in ("HAWKISH", "PANAS", "BEARISH_XAU", PreReleaseBias.HAWKISH.value.upper()):
+        return PreReleaseBias.HAWKISH
+    if cleaned in ("DOVISH", "DINGIN", "BULLISH_XAU", PreReleaseBias.DOVISH.value.upper()):
+        return PreReleaseBias.DOVISH
+    if cleaned in ("MIXED", "NETRAL", "NEUTRAL", PreReleaseBias.MIXED.value.upper()):
+        return PreReleaseBias.MIXED
+    return PreReleaseBias.UNSET
+
+
 def _serialize_scoring_result(
     result: ScoringResult,
     *,
     dry_run: bool,
+    pre_release_bias: PreReleaseBias = PreReleaseBias.UNSET,
 ) -> dict[str, Any]:
     """Serialisasi ScoringResult menjadi JSON presisi (seluruh Decimal berupa string eksak)."""
     components_out: list[dict[str, Any]] = []
@@ -210,9 +341,17 @@ def _serialize_scoring_result(
             }
         )
 
+    confluence = evaluate_confluence(result.signal_bias, pre_release_bias)
+    exec_notes = (
+        confluence.journal_prefix
+        if pre_release_bias != PreReleaseBias.UNSET
+        else ""
+    )
+
     return {
         "bundle_key": result.bundle_key,
         "bundle_name": result.bundle_name,
+        "pillar_key": BUNDLE_TO_PILLAR.get(result.bundle_key),
         "run_mode": result.run_mode.value,
         "run_mode_label": result.run_mode.label_id,
         "market_regime": result.market_regime.value,
@@ -255,9 +394,16 @@ def _serialize_scoring_result(
         "conflict_reasons": list(result.conflict_reasons),
         "warnings": list(result.warnings),
         "normalization_notes": list(result.normalization_notes),
+        "confluence": {
+            "tag": confluence.tag.value,
+            "tag_key": confluence.tag.name,
+            "pre_release_bias": confluence.pre_release_bias.value,
+            "message": confluence.message,
+            "journal_prefix": confluence.journal_prefix,
+        },
         "checklist": list(PRE_EXECUTION_CHECKLIST),
         "telegram_html": build_telegram_html(result, dry_run=dry_run),
-        "journal_row": build_journal_row(result),
+        "journal_row": build_journal_row(result, execution_notes=exec_notes),
     }
 
 
@@ -492,44 +638,7 @@ def api_health(check_schedule: bool = Query(default=True)) -> dict[str, Any]:
 @app.get("/api/bundles")
 def api_bundles() -> dict[str, Any]:
     """Metadata lengkap 9 paket resmi, 19 indikator (termasuk PCE YoY), dan 5 regime."""
-    bundles_out: list[dict[str, Any]] = []
-    for b_key in ORDERED_BUNDLE_KEYS:
-        b = RELEASE_BUNDLES[b_key]
-        comps = []
-        for ind_key, weight in b.weights.items():
-            spec = INDICATORS[ind_key]
-            comps.append(
-                {
-                    "indicator_key": spec.key,
-                    "display_name": spec.display_name,
-                    "category": spec.category,
-                    "unit": spec.canonical_unit.value,
-                    "historical_std_dev": str(spec.historical_std_dev),
-                    "polarity": spec.polarity,
-                    "plausible_min": str(spec.plausible_min),
-                    "plausible_max": str(spec.plausible_max),
-                    "weight": str(weight),
-                    "weight_pct": int(weight * Decimal("100")),
-                    "is_revision_indicator": ind_key == b.primary_revision_indicator,
-                }
-            )
-        bundles_out.append(
-            {
-                "key": b.key,
-                "display_name": b.display_name,
-                "short_label": BUNDLE_SHORT_LABELS.get(b.key, b.key),
-                "is_single_release": b.is_single_release,
-                "primary_revision_indicator": b.primary_revision_indicator,
-                "revision_weight": str(b.revision_weight),
-                "revision_contribution_cap": str(b.revision_contribution_cap),
-                "revision_hard_conflict_z": (
-                    str(b.revision_hard_conflict_z)
-                    if b.revision_hard_conflict_z is not None
-                    else None
-                ),
-                "components": comps,
-            }
-        )
+    bundles_out = [_serialize_bundle_spec(RELEASE_BUNDLES[b_key]) for b_key in ORDERED_BUNDLE_KEYS]
 
     indicators_out = [
         {
@@ -573,7 +682,101 @@ def api_bundles() -> dict[str, Any]:
         "checklist": list(PRE_EXECUTION_CHECKLIST),
         "non_usd_currencies": radar_currencies_out,
         "journal_columns": list(JOURNAL_COLUMNS),
+        "bundle_to_pillar": dict(BUNDLE_TO_PILLAR),
     }
+
+
+@app.get("/api/pillars")
+def api_pillars() -> dict[str, Any]:
+    """Metadata 4 Pilar Makro Workstation beserta indikator pendukung pra-rilis & paket resmi."""
+    pillars_out: list[dict[str, Any]] = []
+    for p_key in ORDERED_PILLAR_KEYS:
+        pillar = MACRO_PILLARS[p_key]
+        pillars_out.append(
+            {
+                "key": pillar.key,
+                "title": pillar.title,
+                "short_title": pillar.short_title,
+                "subtitle": pillar.subtitle,
+                "accent_color": pillar.accent_color,
+                "bundle_keys": list(pillar.bundle_keys),
+                "bundles": [
+                    _serialize_bundle_spec(RELEASE_BUNDLES[bk]) for bk in pillar.bundle_keys
+                ],
+                "leading_indicators": [
+                    {
+                        "key": li.key,
+                        "name": li.name,
+                        "description": li.description,
+                        "external_url": li.external_url,
+                        "external_label": li.external_label,
+                        "auto_source": li.auto_source,
+                    }
+                    for li in pillar.leading_indicators
+                ],
+            }
+        )
+
+    return {
+        "pillars": pillars_out,
+        "bundle_to_pillar": dict(BUNDLE_TO_PILLAR),
+    }
+
+
+@app.post("/api/thresholds")
+def api_thresholds(payload: ThresholdRequest) -> dict[str, Any]:
+    """Hitung Peta Ambang Pra-Rilis (Decimal eksak) untuk BUY / ZONA NETRAL / SELL."""
+    try:
+        bundle = resolve_bundle(payload.bundle_key)
+    except KeyError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    try:
+        regime = MarketRegime(payload.market_regime.strip().upper())
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Regime pasar tidak dikenal: '{payload.market_regime}'.",
+        ) from exc
+
+    try:
+        multiplier, _ = validate_macro_multiplier(payload.macro_multiplier, clamp=False)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    parsed_forecasts: dict[str, Optional[Decimal]] = {}
+    for raw_key, raw_val in payload.forecasts.items():
+        ind_key = raw_key.strip().upper()
+        if ind_key not in bundle.weights:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Indikator '{ind_key}' bukan bagian dari paket '{bundle.key}'.",
+            )
+        if raw_val is None or (isinstance(raw_val, str) and not raw_val.strip()):
+            parsed_forecasts[ind_key] = None
+            continue
+        spec = INDICATORS[ind_key]
+        try:
+            parsed = parse_economic_value(raw_val, spec.canonical_unit)
+        except ValueError as err:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Format Forecast salah pada {spec.display_name}: {err}",
+            ) from err
+        parsed_forecasts[ind_key] = parsed.value if parsed is not None else None
+
+    try:
+        tmap = calculate_trigger_thresholds(
+            bundle,
+            parsed_forecasts,
+            regime=regime,
+            multiplier=multiplier,
+            force_multiplier=payload.force_multiplier,
+        )
+    except ScoringValidationError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    return _serialize_threshold_map(tmap)
 
 
 @app.get("/api/schedule/usd")
@@ -588,6 +791,7 @@ def api_schedule_usd(
     events_out: list[dict[str, Any]] = []
     hidden_ignored_count = 0
     concurrent_warnings: list[str] = []
+    adp_hint: Optional[dict[str, str]] = None
 
     for group in schedule.groups:
         if group.is_concurrent_high_impact and group.concurrency_warning:
@@ -598,6 +802,16 @@ def api_schedule_usd(
         ]
 
         for evt in group.events:
+            low_title = evt.title.lower()
+            if "adp" in low_title and ("employment" in low_title or "non-farm" in low_title or "nonfarm" in low_title):
+                adp_hint = {
+                    "title": evt.title,
+                    "timestamp_wib": evt.timestamp_wib,
+                    "actual_raw": evt.actual_raw or "-",
+                    "forecast_raw": evt.forecast_raw or "-",
+                    "previous_raw": evt.previous_raw or "-",
+                }
+
             if not show_all and evt.category == EventCategory.IGNORED:
                 hidden_ignored_count += 1
                 continue
@@ -616,10 +830,12 @@ def api_schedule_usd(
                     "xau_impact_label": evt.xau_impact_label,
                     "bundle_key": evt.bundle_key,
                     "bundle_short_label": BUNDLE_SHORT_LABELS.get(evt.bundle_key or "", "-"),
+                    "pillar_key": BUNDLE_TO_PILLAR.get(evt.bundle_key or ""),
                     "indicator_key": evt.indicator_key,
                     "timestamp_utc": evt.timestamp_utc.isoformat(),
                     "timestamp_wib": evt.timestamp_wib,
                     "timestamp_et": evt.timestamp_et,
+                    "is_all_day": evt.category == EventCategory.BANK_HOLIDAY,
                     "forecast_raw": evt.forecast_raw or "-",
                     "previous_raw": evt.previous_raw or "-",
                     "actual_raw": evt.actual_raw or "-",
@@ -657,6 +873,7 @@ def api_schedule_usd(
         "bank_holidays": holidays_out,
         "concurrent_warnings": concurrent_warnings,
         "warnings": list(schedule.warnings),
+        "adp_hint": adp_hint,
         "events": events_out,
     }
 
@@ -755,8 +972,10 @@ def api_score(payload: ScoreRequest) -> dict[str, Any]:
             if write_res.written:
                 local_journal_saved = True
 
+    pre_bias = _parse_pre_release_bias(payload.pre_release_bias)
     serialized_results = [
-        _serialize_scoring_result(res, dry_run=payload.dry_run) for res in scored_results
+        _serialize_scoring_result(res, dry_run=payload.dry_run, pre_release_bias=pre_bias)
+        for res in scored_results
     ]
     serialized_cross = (
         _serialize_cross_bundle(cross_eval, dry_run=payload.dry_run)

@@ -15,6 +15,8 @@ from models import (
     AppSettings,
     CalendarProviderType,
     IndicatorSpec,
+    LeadingIndicatorSpec,
+    MacroPillarSpec,
     MarketRegime,
     NonUsdCurrencySpec,
     RegimeRule,
@@ -539,9 +541,157 @@ for _bundle_key, _bundle in RELEASE_BUNDLES.items():
     for _ind_key in _bundle.weights:
         INDICATOR_TO_BUNDLE[_ind_key] = _bundle_key
 
+# ==============================================================================
+# Registri 4 Pilar Makro Workstation & Indikator Pendukung Pra-Rilis
+# ==============================================================================
+CLEVELAND_FED_NOWCAST_URL: str = (
+    "https://www.clevelandfed.org/indicators-and-data/inflation-nowcasting"
+)
+ATLANTA_FED_GDPNOW_URL: str = "https://www.atlantafed.org/cqer/research/gdpnow"
+
+MACRO_PILLARS: dict[str, MacroPillarSpec] = {
+    "LABOR": MacroPillarSpec(
+        key="LABOR",
+        title="Tenaga Kerja",
+        short_title="Tenaga Kerja",
+        subtitle="NFP & Initial Jobless Claims",
+        accent_color="#38BDF8",
+        bundle_keys=("NFP_BUNDLE", "INITIAL_JOBLESS_CLAIMS_RELEASE"),
+        leading_indicators=(
+            LeadingIndicatorSpec(
+                key="ADP_NFP",
+                name="ADP Non-Farm Employment",
+                description="Estimasi tenaga kerja sektor swasta 2 hari sebelum NFP (otomatis terdeteksi dari jadwal bila tersedia).",
+                auto_source="schedule:adp",
+            ),
+            LeadingIndicatorSpec(
+                key="CLAIMS_4W_TREND",
+                name="Tren 4 Pekan Initial Jobless Claims",
+                description="Rata-rata klaim pengangguran 4 minggu terakhir sebagai arah kesehatan pasar tenaga kerja.",
+            ),
+            LeadingIndicatorSpec(
+                key="ISM_EMPLOYMENT",
+                name="ISM Manufacturing & Services (Sub-indeks Employment)",
+                description="Sub-indeks ketenagakerjaan ISM (di atas 50 = ekspansi perekrutan; di bawah 50 = kontraksi).",
+            ),
+            LeadingIndicatorSpec(
+                key="JOLTS_OPENINGS",
+                name="JOLTS Job Openings",
+                description="Jumlah lowongan kerja AS untuk menilai keketatan permintaan tenaga kerja.",
+            ),
+        ),
+    ),
+    "CPI_PPI": MacroPillarSpec(
+        key="CPI_PPI",
+        title="Inflasi Konsumen",
+        short_title="CPI & PPI",
+        subtitle="CPI & PPI Bulanan/Tahunan",
+        accent_color="#FB923C",
+        bundle_keys=("CPI_BUNDLE", "PPI_BUNDLE"),
+        leading_indicators=(
+            LeadingIndicatorSpec(
+                key="CLEVELAND_CPI_NOWCAST",
+                name="Cleveland Fed Inflation Nowcast (CPI)",
+                description="Model estimasi real-time CPI dari Federal Reserve Bank of Cleveland.",
+                external_url=CLEVELAND_FED_NOWCAST_URL,
+                external_label="Cleveland Fed Nowcast",
+            ),
+            LeadingIndicatorSpec(
+                key="WTI_GASOLINE_TREND",
+                name="Tren Harga Minyak WTI & Bensin AS (Bulanan)",
+                description="Kenaikan tajam energi bulanan mendorong risiko kejutan panas pada Headline CPI/PPI.",
+            ),
+            LeadingIndicatorSpec(
+                key="ISM_PRICES_PAID",
+                name="ISM Prices Paid (Sub-indeks Harga)",
+                description="Tekanan biaya input bisnis dari survei ISM Manufacturing & Services.",
+            ),
+            LeadingIndicatorSpec(
+                key="RECENT_PPI_RESULT",
+                name="Hasil PPI Bulan Berjalan",
+                description="Hasil paket PPI terakhir yang tercatat di Jurnal Kalibrasi (30 hari terakhir).",
+                auto_source="journal:PPI_BUNDLE",
+            ),
+        ),
+    ),
+    "PCE": MacroPillarSpec(
+        key="PCE",
+        title="Inflasi The Fed",
+        short_title="PCE (The Fed)",
+        subtitle="Core & Headline PCE",
+        accent_color="#A78BFA",
+        bundle_keys=("PCE_BUNDLE",),
+        leading_indicators=(
+            LeadingIndicatorSpec(
+                key="RECENT_CPI_RESULT",
+                name="Hasil CPI Bulan Berjalan",
+                description="Komponen utama penyusun PCE dari hasil CPI bulan berjalan di Jurnal Kalibrasi (30 hari terakhir).",
+                auto_source="journal:CPI_BUNDLE",
+            ),
+            LeadingIndicatorSpec(
+                key="RECENT_PPI_FOR_PCE",
+                name="Hasil PPI Bulan Berjalan",
+                description="Komponen jasa kesehatan/penerbangan PPI yang langsung masuk ke perhitungan PCE (30 hari terakhir).",
+                auto_source="journal:PPI_BUNDLE",
+            ),
+            LeadingIndicatorSpec(
+                key="CLEVELAND_PCE_NOWCAST",
+                name="Cleveland Fed Inflation Nowcast (PCE)",
+                description="Estimasi real-time Core & Headline PCE dari Federal Reserve Bank of Cleveland.",
+                external_url=CLEVELAND_FED_NOWCAST_URL,
+                external_label="Cleveland Fed Nowcast",
+            ),
+        ),
+    ),
+    "GROWTH": MacroPillarSpec(
+        key="GROWTH",
+        title="Pertumbuhan & Konsumsi",
+        short_title="Pertumbuhan",
+        subtitle="Retail Sales, GDP & ISM PMI",
+        accent_color="#2DD4BF",
+        bundle_keys=(
+            "RETAIL_SALES_BUNDLE",
+            "GDP_QOQ_RELEASE",
+            "ISM_MFG_PMI_RELEASE",
+            "ISM_SERVICES_PMI_RELEASE",
+        ),
+        leading_indicators=(
+            LeadingIndicatorSpec(
+                key="ATLANTA_GDPNOW",
+                name="Atlanta Fed GDPNow",
+                description="Estimasi berjalan pertumbuhan GDP kuartalan dari Federal Reserve Bank of Atlanta.",
+                external_url=ATLANTA_FED_GDPNOW_URL,
+                external_label="Atlanta Fed GDPNow",
+            ),
+            LeadingIndicatorSpec(
+                key="REDBOOK_RETAIL",
+                name="Redbook Retail Sales (Mingguan)",
+                description="Indikator belanja ritel mingguan AS menjelang rilis Retail Sales resmi.",
+            ),
+            LeadingIndicatorSpec(
+                key="CONSUMER_CONFIDENCE",
+                name="Consumer Confidence (CB / UoM)",
+                description="Survei keyakinan konsumen Conference Board & University of Michigan.",
+            ),
+            LeadingIndicatorSpec(
+                key="ISM_PMI_TREND",
+                name="Tren ISM Mfg & Services PMI",
+                description="Momentum ekspansi/kontraksi sektor manufaktur dan jasa AS (batas 50.0).",
+            ),
+        ),
+    ),
+}
+
+ORDERED_PILLAR_KEYS: tuple[str, ...] = ("LABOR", "CPI_PPI", "PCE", "GROWTH")
+
+BUNDLE_TO_PILLAR: dict[str, str] = {}
+for _pillar_key, _pillar in MACRO_PILLARS.items():
+    for _pb_key in _pillar.bundle_keys:
+        BUNDLE_TO_PILLAR[_pb_key] = _pillar_key
+
 
 def _verify_static_registries() -> None:
-    """Validasi invarian registri indikator dan bobot paket saat modul diimpor."""
+    """Validasi invarian registri indikator, bobot paket, dan 4 pilar saat modul diimpor."""
     for key, spec in INDICATORS.items():
         if spec.key != key:
             raise ValueError(f"Kunci indikator tidak cocok: {key} != {spec.key}")
@@ -568,6 +718,18 @@ def _verify_static_registries() -> None:
                 f"Indikator revisi utama paket {bundle_key} "
                 f"({bundle.primary_revision_indicator}) tidak ada dalam bobot paket"
             )
+
+    covered_bundles: set[str] = set()
+    for p_key, pillar in MACRO_PILLARS.items():
+        if pillar.key != p_key:
+            raise ValueError(f"Kunci pilar tidak cocok: {p_key} != {pillar.key}")
+        for bk in pillar.bundle_keys:
+            if bk not in RELEASE_BUNDLES:
+                raise ValueError(f"Pilar {p_key} merujuk paket tak dikenal: {bk}")
+            covered_bundles.add(bk)
+    missing_bundles = set(RELEASE_BUNDLES.keys()) - covered_bundles
+    if missing_bundles:
+        raise ValueError(f"Paket resmi belum masuk ke 4 pilar makro: {sorted(missing_bundles)}")
 
 
 _verify_static_registries()

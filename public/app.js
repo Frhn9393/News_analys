@@ -1,21 +1,44 @@
 /* ============================================================================
-   Sistem Analisis Berita Ekonomi XAUUSD (Gold) — Frontend Dashboard Script
+   XAUUSD Macro Workstation — 4-Pillar Client Controller (Bahasa Indonesia)
    ============================================================================ */
 
 "use strict";
 
 const JOURNAL_STORAGE_KEY = "xauusd_calibration_journal_v1";
+const PRERELEASE_STORAGE_KEY = "xauusd_prerelease_pillars_v1";
+const THIRTY_DAYS_MS = 30 * 24 * 60 * 60 * 1000;
+
+const PILLAR_ICONS = {
+  LABOR: `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>`,
+  CPI_PPI: `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8.5 14.5A2.5 2.5 0 0 0 11 12c0-1.38-.5-2-1-3-1.072-2.143-.224-4.054 2-6 .5 2.5 2 4.9 4 6.5 2 1.6 3 3.5 3 5.5a7 7 0 1 1-14 0c0-1.153.433-2.294 1-3a2.5 2.5 0 0 0 2.5 2.5z"/></svg>`,
+  PCE: `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 22h18"/><path d="M6 18v-7"/><path d="M10 18v-7"/><path d="M14 18v-7"/><path d="M18 18v-7"/><path d="M12 2 2 7h20L12 2z"/></svg>`,
+  GROWTH: `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="22 7 13.5 15.5 8.5 10.5 2 17"/><polyline points="16 7 22 7 22 13"/></svg>`,
+};
+
+const PILLAR_TINTS = {
+  LABOR: "rgba(56, 189, 248, 0.13)",
+  CPI_PPI: "rgba(251, 146, 60, 0.13)",
+  PCE: "rgba(167, 139, 250, 0.14)",
+  GROWTH: "rgba(45, 212, 191, 0.13)",
+};
 
 const state = {
   health: null,
-  metadata: null, // { bundles, indicators, regimes, checklist, non_usd_currencies, journal_columns }
+  metadata: null, // from /api/bundles
+  pillarsMeta: null, // from /api/pillars
   usdSchedule: null,
   radarData: null,
   radarCurrency: "ALL",
+  evalMode: "pillar", // "pillar" | "simultaneous" | "single"
+  activePillarKey: "LABOR",
+  activeBundleKey: "NFP_BUNDLE",
+  prereleaseStore: {}, // { [pillarKey]: { [indKey]: { stance: 'hawkish'|'neutral'|'dovish'|'', note: '', manual: boolean } } }
   lastScorePayload: null,
   lastScoreResponse: null,
   journalRows: [],
   pendingTelegramMode: "score",
+  thresholdTimer: null,
+  thresholdReqSeq: 0,
 };
 
 // ============================================================================
@@ -34,16 +57,14 @@ function escapeHtml(value) {
     .replaceAll("'", "&#39;");
 }
 
-function showToast(message, type = "info", durationMs = 4200) {
+function showToast(message, type = "info", durationMs = 4000) {
   const region = $("toast-region");
   if (!region) return;
   const el = document.createElement("div");
   el.className = `toast toast-${type}`;
   el.textContent = message;
   region.appendChild(el);
-  window.setTimeout(() => {
-    el.remove();
-  }, durationMs);
+  window.setTimeout(() => el.remove(), durationMs);
 }
 
 async function apiFetchJson(url, options = {}) {
@@ -69,7 +90,7 @@ async function apiFetchJson(url, options = {}) {
 }
 
 // ============================================================================
-// Jam Live WIB & ET (EST/EDT otomatis melalui Intl TimeZone)
+// Jam Live WIB & ET (EST/EDT otomatis)
 // ============================================================================
 function startDualClock() {
   const fmtWib = new Intl.DateTimeFormat("id-ID", {
@@ -91,10 +112,9 @@ function startDualClock() {
     hour12: false,
     timeZoneName: "short",
   });
-
   const tick = () => {
     const now = new Date();
-    $("clock-wib").textContent = `${fmtWib.format(now)} WIB`;
+    $("clock-wib").textContent = fmtWib.format(now);
     $("clock-et").textContent = fmtEt.format(now);
   };
   tick();
@@ -102,10 +122,10 @@ function startDualClock() {
 }
 
 // ============================================================================
-// Navigasi Tab Aksesibel (Keyboard Arrow Keys + Focus)
+// Navigasi 4 Tab Aksesibel (Keyboard Arrow + Focus)
 // ============================================================================
 const TAB_MAP = [
-  { tabId: "tab-calculator", panelId: "panel-calculator" },
+  { tabId: "tab-workstation", panelId: "panel-workstation" },
   { tabId: "tab-usd-schedule", panelId: "panel-usd-schedule" },
   { tabId: "tab-nonusd-radar", panelId: "panel-nonusd-radar" },
   { tabId: "tab-journal", panelId: "panel-journal" },
@@ -124,7 +144,6 @@ function activateTab(targetTabId, { moveFocus = false } = {}) {
       if (moveFocus) tab.focus();
     }
   }
-
   if (targetTabId === "tab-usd-schedule" && !state.usdSchedule) {
     loadUsdSchedule(false);
   } else if (targetTabId === "tab-nonusd-radar" && !state.radarData) {
@@ -150,19 +169,11 @@ function initTabs() {
   });
 }
 
-// ============================================================================
-// Fallback closedby="any" untuk Browser Tanpa HTMLDialogElement.closedBy
-// ============================================================================
 function initDialogClosedByFallback() {
   if ("closedBy" in HTMLDialogElement.prototype) return;
   const isOutside = (e, dialog) => {
-    const rect = dialog.getBoundingClientRect();
-    return (
-      e.clientX < rect.left ||
-      e.clientX > rect.right ||
-      e.clientY < rect.top ||
-      e.clientY > rect.bottom
-    );
+    const r = dialog.getBoundingClientRect();
+    return e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom;
   };
   for (const dialog of document.querySelectorAll('dialog[closedby="any"]')) {
     let pressedOutside = false;
@@ -176,8 +187,12 @@ function initDialogClosedByFallback() {
 }
 
 // ============================================================================
-// Inisialisasi Metadata, Health & Form Kalkulator
+// Helper Pencarian Metadata
 // ============================================================================
+function findPillarSpec(pillarKey) {
+  return state.pillarsMeta?.pillars.find((p) => p.key === pillarKey) || null;
+}
+
 function findBundleSpec(bundleKey) {
   return state.metadata?.bundles.find((b) => b.key === bundleKey) || null;
 }
@@ -190,84 +205,346 @@ function findRegimeSpec(regimeKey) {
   return state.metadata?.regimes.find((r) => r.key === regimeKey) || null;
 }
 
-function populateSelectors() {
-  const bundles = state.metadata.bundles;
-  const indicators = state.metadata.indicators;
-  const regimes = state.metadata.regimes;
-
-  const sel1 = $("select-bundle-1");
-  const sel2 = $("select-bundle-2");
-  const selSingle = $("select-single-indicator");
-  const selRegime = $("select-regime");
-
-  sel1.innerHTML = bundles
-    .map((b) => `<option value="${escapeHtml(b.key)}">${escapeHtml(b.display_name)}</option>`)
-    .join("");
-  sel2.innerHTML = bundles
-    .map((b) => `<option value="${escapeHtml(b.key)}">${escapeHtml(b.display_name)}</option>`)
-    .join("");
-
-  sel1.value = "CPI_BUNDLE";
-  sel2.value = "INITIAL_JOBLESS_CLAIMS_RELEASE";
-
-  selSingle.innerHTML = indicators
-    .map(
-      (i) =>
-        `<option value="${escapeHtml(i.key)}">${escapeHtml(i.display_name)} (${escapeHtml(i.category)})</option>`
-    )
-    .join("");
-
-  selRegime.innerHTML = regimes
-    .map(
-      (r) =>
-        `<option value="${escapeHtml(r.key)}">${escapeHtml(r.label_id)} (SELL &gt;= +${escapeHtml(
-          r.bearish_threshold
-        )} | BUY &lt;= -${escapeHtml(r.bullish_threshold)})</option>`
-    )
-    .join("");
-
-  // Gunakan THIN_LIQUIDITY secara otomatis jika Bank Holiday terdeteksi
-  if (state.health?.thin_liquidity_detected) {
-    selRegime.value = "THIN_LIQUIDITY";
-  } else if (state.health?.default_regime) {
-    selRegime.value = state.health.default_regime;
-  }
-
-  if (state.health?.default_multiplier) {
-    $("input-multiplier").value = state.health.default_multiplier;
-  }
-
-  updateRegimeHintAndGuardrail();
-  renderCalculatorInputs();
+function getPillarForBundle(bundleKey) {
+  return state.pillarsMeta?.bundle_to_pillar?.[bundleKey] || null;
 }
 
-function updateRegimeHintAndGuardrail() {
-  const regimeKey = $("select-regime").value;
-  const regimeSpec = findRegimeSpec(regimeKey);
-  $("regime-note-preview").textContent = regimeSpec ? regimeSpec.note : "";
-
-  const rawMult = $("input-multiplier").value.trim().replace(",", ".");
-  const parsedNum = Number(rawMult);
-  const isOverOne = !Number.isNaN(parsedNum) && parsedNum > 1.0;
-  const isDefensive = Boolean(regimeSpec?.is_defensive);
-
-  const warnEl = $("multiplier-guardrail-msg");
-  const forceWrap = $("wrap-force-multiplier");
-  if (isDefensive && isOverOne) {
-    warnEl.textContent =
-      "Peringatan: Pengali > 1.00x pada regime defensif akan dibatasi ke 1.00x kecuali opsi Paksa dicentang.";
-    warnEl.hidden = false;
-    forceWrap.hidden = false;
-  } else {
-    warnEl.hidden = true;
-    forceWrap.hidden = true;
-    $("chk-force-multiplier").checked = false;
+// ============================================================================
+// Persistensi & Auto-Hint Data Pendukung Pra-Rilis (Tahap 1)
+// ============================================================================
+function loadPrereleaseStore() {
+  try {
+    const raw = window.localStorage.getItem(PRERELEASE_STORAGE_KEY);
+    const parsed = raw ? JSON.parse(raw) : {};
+    state.prereleaseStore = parsed && typeof parsed === "object" ? parsed : {};
+  } catch {
+    state.prereleaseStore = {};
   }
+}
+
+function savePrereleaseStore() {
+  try {
+    window.localStorage.setItem(PRERELEASE_STORAGE_KEY, JSON.stringify(state.prereleaseStore));
+  } catch {
+    // Abaikan kuota penuh
+  }
+}
+
+function findRecentJournalResultForBundle(bundleKey) {
+  const bSpec = findBundleSpec(bundleKey);
+  if (!bSpec || !state.journalRows.length) return null;
+  const nowMs = Date.now();
+  for (const row of state.journalRows) {
+    if (String(row.Bundle_Name || "").trim() !== bSpec.display_name) continue;
+    const rawWib = String(row.Timestamp_WIB || "").replace(" WIB", "").replace(" ", "T");
+    const parsedMs = Date.parse(`${rawWib}+07:00`);
+    if (!Number.isNaN(parsedMs) && nowMs - parsedMs > THIRTY_DAYS_MS) continue;
+    const bias = String(row.Signal_Bias || "");
+    const score = String(row.Final_Composite || "");
+    let stance = "neutral";
+    if (bias.includes("BEARISH")) stance = "hawkish";
+    else if (bias.includes("BULLISH")) stance = "dovish";
+    return {
+      stance,
+      note: `Jurnal (${row.Timestamp_WIB?.slice(0, 10) || "baru"}): Skor ${score} — ${bias.split(" (")[0]}`,
+      badge: "Auto Jurnal (30h)",
+    };
+  }
+  return null;
+}
+
+function getAutoHintForLeadingIndicator(indSpec) {
+  if (!indSpec.auto_source) return null;
+  if (indSpec.auto_source === "schedule:adp") {
+    const adp = state.usdSchedule?.adp_hint;
+    if (!adp) return null;
+    const note = `ADP: Akt ${adp.actual_raw} vs Fcst ${adp.forecast_raw} (Prev ${adp.previous_raw})`;
+    return { stance: "", note, badge: "Auto Jadwal" };
+  }
+  if (indSpec.auto_source.startsWith("journal:")) {
+    const bundleKey = indSpec.auto_source.split(":")[1];
+    return findRecentJournalResultForBundle(bundleKey);
+  }
+  return null;
+}
+
+function getIndicatorSelection(pillarKey, indSpec) {
+  const saved = state.prereleaseStore?.[pillarKey]?.[indSpec.key];
+  const autoHint = getAutoHintForLeadingIndicator(indSpec);
+  if (saved && saved.manual) {
+    return {
+      stance: saved.stance || "",
+      note: saved.note || "",
+      autoBadge: null,
+    };
+  }
+  if (autoHint) {
+    return {
+      stance: saved?.stance || autoHint.stance || "",
+      note: saved?.note || autoHint.note || "",
+      autoBadge: autoHint.badge,
+    };
+  }
+  return {
+    stance: saved?.stance || "",
+    note: saved?.note || "",
+    autoBadge: null,
+  };
+}
+
+function computePrereleaseSummary(pillarKey) {
+  const pillar = findPillarSpec(pillarKey);
+  if (!pillar) {
+    return { code: "UNSET", label: "BELUM DIISI", tone: "slate", hawkish: 0, neutral: 0, dovish: 0 };
+  }
+  let hawkish = 0;
+  let neutral = 0;
+  let dovish = 0;
+  for (const ind of pillar.leading_indicators) {
+    const sel = getIndicatorSelection(pillarKey, ind);
+    if (sel.stance === "hawkish") hawkish += 1;
+    else if (sel.stance === "dovish") dovish += 1;
+    else if (sel.stance === "neutral") neutral += 1;
+  }
+  const totalSet = hawkish + neutral + dovish;
+  if (totalSet === 0) {
+    return { code: "UNSET", label: "BELUM DIISI", tone: "slate", hawkish, neutral, dovish };
+  }
+  if (hawkish > dovish) {
+    return {
+      code: "HAWKISH",
+      label: "CONDONG HAWKISH USD (BEARISH XAU)",
+      tone: "red",
+      hawkish,
+      neutral,
+      dovish,
+    };
+  }
+  if (dovish > hawkish) {
+    return {
+      code: "DOVISH",
+      label: "CONDONG DOVISH USD (BULLISH XAU)",
+      tone: "green",
+      hawkish,
+      neutral,
+      dovish,
+    };
+  }
+  return { code: "MIXED", label: "CAMPURAN / NETRAL", tone: "amber", hawkish, neutral, dovish };
+}
+
+function renderPrereleasePanel() {
+  const detailsEl = $("prerelease-details");
+  if (state.evalMode !== "pillar") {
+    detailsEl.hidden = true;
+    return;
+  }
+  detailsEl.hidden = false;
+
+  const pillar = findPillarSpec(state.activePillarKey);
+  if (!pillar) return;
+
+  $("prerelease-summary-title").textContent = `Tahap 1: Data Pendukung Pra-Rilis — ${pillar.title}`;
+
+  const listEl = $("leading-indicators-list");
+  listEl.innerHTML = pillar.leading_indicators
+    .map((ind) => {
+      const sel = getIndicatorSelection(pillar.key, ind);
+      const extLinkHtml = ind.external_url
+        ? `<a class="ext-link" href="${escapeHtml(ind.external_url)}" target="_blank" rel="noopener noreferrer">${escapeHtml(
+            ind.external_label || "Buka Sumber"
+          )} ↗</a>`
+        : "";
+      const autoBadgeHtml = sel.autoBadge
+        ? `<span class="pill pill-pillar">${escapeHtml(sel.autoBadge)}</span>`
+        : "";
+
+      return `
+        <div class="leading-row" data-li-key="${escapeHtml(ind.key)}">
+          <div class="leading-meta">
+            <div class="leading-title-line">
+              <span class="leading-name">${escapeHtml(ind.name)}</span>
+              ${extLinkHtml}
+              ${autoBadgeHtml}
+            </div>
+            <p class="leading-desc">${escapeHtml(ind.description)}</p>
+          </div>
+          <div class="leading-controls">
+            <div class="stance-pills" role="group" aria-label="Status ${escapeHtml(ind.name)}">
+              <button type="button" class="stance-btn" data-stance="hawkish" aria-pressed="${
+                sel.stance === "hawkish" ? "true" : "false"
+              }">Panas (Hawkish)</button>
+              <button type="button" class="stance-btn" data-stance="neutral" aria-pressed="${
+                sel.stance === "neutral" ? "true" : "false"
+              }">Netral</button>
+              <button type="button" class="stance-btn" data-stance="dovish" aria-pressed="${
+                sel.stance === "dovish" ? "true" : "false"
+              }">Dingin (Dovish)</button>
+            </div>
+            <input type="text" class="leading-note-input" data-li-note="${escapeHtml(
+              ind.key
+            )}" placeholder="Catatan/angka singkat (opsional)..." value="${escapeHtml(sel.note)}">
+          </div>
+        </div>
+      `;
+    })
+    .join("");
+
+  listEl.querySelectorAll(".leading-row").forEach((row) => {
+    const indKey = row.dataset.liKey;
+    row.querySelectorAll(".stance-btn").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const chosen = btn.dataset.stance;
+        if (!state.prereleaseStore[pillar.key]) state.prereleaseStore[pillar.key] = {};
+        const prev = state.prereleaseStore[pillar.key][indKey] || { stance: "", note: "" };
+        const nextStance = prev.stance === chosen ? "" : chosen;
+        const noteInput = row.querySelector(`[data-li-note="${indKey}"]`);
+        state.prereleaseStore[pillar.key][indKey] = {
+          stance: nextStance,
+          note: noteInput ? noteInput.value : prev.note,
+          manual: true,
+        };
+        savePrereleaseStore();
+        renderPrereleasePanel();
+      });
+    });
+
+    const noteInput = row.querySelector(`[data-li-note="${indKey}"]`);
+    if (noteInput) {
+      noteInput.addEventListener("change", () => {
+        if (!state.prereleaseStore[pillar.key]) state.prereleaseStore[pillar.key] = {};
+        const prev = state.prereleaseStore[pillar.key][indKey] || { stance: "", note: "" };
+        state.prereleaseStore[pillar.key][indKey] = {
+          stance: prev.stance,
+          note: noteInput.value.trim(),
+          manual: true,
+        };
+        savePrereleaseStore();
+      });
+    }
+  });
+
+  updatePrereleaseSummaryBar();
+}
+
+function updatePrereleaseSummaryBar() {
+  const summary = computePrereleaseSummary(state.activePillarKey);
+  const pill = $("prerelease-summary-pill");
+  const text = $("prerelease-bias-text");
+  const tally = $("prerelease-tally");
+
+  pill.textContent = summary.label;
+  pill.className = `pill pill-${summary.tone === "red" ? "red" : summary.tone === "green" ? "green" : summary.tone === "amber" ? "amber" : "slate"}`;
+
+  text.textContent = summary.label;
+  text.className = `bias-value tone-${summary.tone}`;
+  tally.textContent = `${summary.hawkish} Panas • ${summary.neutral} Netral • ${summary.dovish} Dingin`;
+}
+
+// ============================================================================
+// Rendering 4 Pilar, Mode Switch & Form Input Komponen (Tahap 2)
+// ============================================================================
+function renderPillarCards() {
+  const container = $("pillar-cards");
+  const pillars = state.pillarsMeta?.pillars || [];
+
+  container.innerHTML = pillars
+    .map((p) => {
+      const isActive = p.key === state.activePillarKey;
+      const tags = p.bundles
+        .map((b) => `<span class="pillar-tag">${escapeHtml(b.short_label)}</span>`)
+        .join("");
+      const tint = PILLAR_TINTS[p.key] || "rgba(56, 189, 248, 0.12)";
+      return `
+        <button type="button" class="pillar-card" data-pillar-key="${escapeHtml(p.key)}" aria-pressed="${
+          isActive ? "true" : "false"
+        }" style="--card-accent:${escapeHtml(p.accent_color)};--card-tint:${tint};">
+          <div class="pillar-card-head">
+            <span class="pillar-card-title">${escapeHtml(p.title)}</span>
+            <span class="pillar-icon">${PILLAR_ICONS[p.key] || ""}</span>
+          </div>
+          <span class="pillar-card-sub">${escapeHtml(p.subtitle)}</span>
+          <div class="pillar-tag-row">${tags}</div>
+        </button>
+      `;
+    })
+    .join("");
+
+  container.querySelectorAll(".pillar-card").forEach((card) => {
+    card.addEventListener("click", () => {
+      selectPillar(card.dataset.pillarKey);
+    });
+  });
+}
+
+function renderPillarBundlePills() {
+  const pillar = findPillarSpec(state.activePillarKey);
+  const container = $("pillar-bundle-pills");
+  if (!pillar) return;
+
+  if (!pillar.bundle_keys.includes(state.activeBundleKey)) {
+    state.activeBundleKey = pillar.bundle_keys[0];
+  }
+
+  container.innerHTML = pillar.bundles
+    .map(
+      (b) => `
+      <button type="button" class="bundle-pill-btn" data-bundle-key="${escapeHtml(b.key)}" aria-pressed="${
+        b.key === state.activeBundleKey ? "true" : "false"
+      }">${escapeHtml(b.display_name)}</button>
+    `
+    )
+    .join("");
+
+  container.querySelectorAll(".bundle-pill-btn").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      state.activeBundleKey = btn.dataset.bundleKey;
+      renderPillarBundlePills();
+      renderCalculatorInputs();
+      scheduleThresholdUpdate();
+    });
+  });
+}
+
+function selectPillar(pillarKey, { bundleKey = null, prefillMap = null } = {}) {
+  const pillar = findPillarSpec(pillarKey);
+  if (!pillar) return;
+  state.activePillarKey = pillar.key;
+  state.activeBundleKey =
+    bundleKey && pillar.bundle_keys.includes(bundleKey) ? bundleKey : pillar.bundle_keys[0];
+  $("workstation-root").dataset.pillar = pillar.key;
+
+  renderPillarCards();
+  renderPillarBundlePills();
+  renderPrereleasePanel();
+  renderCalculatorInputs(prefillMap);
+  scheduleThresholdUpdate(true);
+}
+
+function setEvalMode(mode, { prefillMap = null } = {}) {
+  state.evalMode = mode;
+  document.querySelectorAll(".seg-btn").forEach((btn) => {
+    btn.setAttribute("aria-pressed", btn.dataset.mode === mode ? "true" : "false");
+  });
+
+  $("pillar-selector-wrap").hidden = mode !== "pillar";
+  $("simultaneous-selector-wrap").hidden = mode !== "simultaneous";
+  $("single-selector-wrap").hidden = mode !== "single";
+
+  const captions = {
+    pillar: "Pilih pilar makro untuk menyiapkan data pendukung pra-rilis dan kalkulator sinyal.",
+    simultaneous: "Mode Serentak [2 Paket]: Evaluasi 2 paket bersamaan untuk deteksi konflik lintas-paket.",
+    single: "Mode 1 Indikator Bebas: Hitung 1 indikator ekonomi AS pilihan Anda pada bobot 100%.",
+  };
+  $("workstation-mode-caption").textContent = captions[mode] || "";
+
+  renderPrereleasePanel();
+  renderCalculatorInputs(prefillMap);
+  scheduleThresholdUpdate(true);
 }
 
 function getActiveBundleSpecsForForm() {
-  const mode = $("calc-mode").value;
-  if (mode === "single") {
+  if (state.evalMode === "single") {
     const indKey = $("select-single-indicator").value;
     const ind = findIndicatorSpec(indKey);
     if (!ind) return [];
@@ -292,12 +569,14 @@ function getActiveBundleSpecsForForm() {
     ];
   }
 
-  const b1 = findBundleSpec($("select-bundle-1").value);
-  if (mode === "simultaneous") {
+  if (state.evalMode === "simultaneous") {
+    const b1 = findBundleSpec($("select-bundle-1").value);
     const b2 = findBundleSpec($("select-bundle-2").value);
     return [b1, b2].filter(Boolean);
   }
-  return b1 ? [b1] : [];
+
+  const active = findBundleSpec(state.activeBundleKey);
+  return active ? [active] : [];
 }
 
 function unitPlaceholder(unit) {
@@ -313,8 +592,9 @@ function renderCalculatorInputs(prefillMap = null) {
   container.innerHTML = specs
     .map((bundle, slotIdx) => {
       const revInfo = bundle.revision_hard_conflict_z
-        ? `Revisi Sensitif: koef ${bundle.revision_weight}, konflik keras >= ±${bundle.revision_hard_conflict_z}σ`
-        : `Revisi Standar: koef ${bundle.revision_weight}`;
+        ? `Revisi Sensitif: ${bundle.revision_weight}x (blokir >= ±${bundle.revision_hard_conflict_z}σ)`
+        : `Revisi Standar: ${bundle.revision_weight}x`;
+
       const rowsHtml = bundle.components
         .map((comp) => {
           const pf = prefillMap?.[comp.indicator_key] || {};
@@ -322,7 +602,7 @@ function renderCalculatorInputs(prefillMap = null) {
           const polLabel = comp.polarity > 0 ? "+ USD Kuat" : "- USD Lemah";
           const revClass = comp.is_revision_indicator ? "rev-highlight" : "";
           const revTag = comp.is_revision_indicator
-            ? ` <span class="pill pill-cyan">Indikator Revisi</span>`
+            ? ` <span class="pill pill-pillar">Jangkar</span>`
             : "";
 
           return `
@@ -356,27 +636,171 @@ function renderCalculatorInputs(prefillMap = null) {
         <div class="bundle-box" data-slot-box="${slotIdx}" data-bundle-key="${escapeHtml(bundle.key)}">
           <div class="bundle-box-head">
             <h3 class="bundle-box-title">${specs.length > 1 ? `Paket ${slotIdx + 1}: ` : ""}${escapeHtml(bundle.display_name)}</h3>
-            <span class="pill pill-muted">${escapeHtml(revInfo)}</span>
+            <span class="pill pill-slate">${escapeHtml(revInfo)}</span>
           </div>
           ${rowsHtml}
         </div>
       `;
     })
     .join("");
+
+  // Perbarui Peta Ambang Pra-Rilis setiap kali angka Forecast berubah
+  container.querySelectorAll('[data-field="forecast"]').forEach((input) => {
+    input.addEventListener("input", () => scheduleThresholdUpdate(false));
+  });
 }
 
-function updateModeVisibility() {
-  const mode = $("calc-mode").value;
-  $("group-bundle-1").hidden = mode === "single";
-  $("group-bundle-2").hidden = mode !== "simultaneous";
-  $("group-single-indicator").hidden = mode !== "single";
-  $("label-bundle-1").textContent =
-    mode === "simultaneous" ? "Paket Serentak ke-1" : "Pilih Paket Berita";
-  renderCalculatorInputs();
+function updateRegimeHintAndGuardrail() {
+  const regimeKey = $("select-regime").value;
+  const regimeSpec = findRegimeSpec(regimeKey);
+  $("regime-note-preview").textContent = regimeSpec ? regimeSpec.note : "";
+  $("threshold-regime-chip").textContent = regimeKey || "NORMAL";
+
+  const rawMult = $("input-multiplier").value.trim().replace(",", ".");
+  const parsedNum = Number(rawMult);
+  const isOverOne = !Number.isNaN(parsedNum) && parsedNum > 1.0;
+  const isDefensive = Boolean(regimeSpec?.is_defensive);
+
+  const warnEl = $("multiplier-guardrail-msg");
+  const forceWrap = $("wrap-force-multiplier");
+  if (isDefensive && isOverOne) {
+    warnEl.textContent =
+      "Guardrail Defensif: Pengali > 1.00x otomatis dibatasi ke 1.00x kecuali opsi Paksa dicentang.";
+    warnEl.hidden = false;
+    forceWrap.hidden = false;
+  } else {
+    warnEl.hidden = true;
+    forceWrap.hidden = true;
+    $("chk-force-multiplier").checked = false;
+  }
+  scheduleThresholdUpdate(false);
 }
 
+// ============================================================================
+// Live Peta Ambang Pra-Rilis (POST /api/thresholds — Exact Decimal)
+// ============================================================================
+function scheduleThresholdUpdate(immediate = false) {
+  if (state.thresholdTimer) {
+    window.clearTimeout(state.thresholdTimer);
+    state.thresholdTimer = null;
+  }
+  if (immediate) {
+    refreshThresholdMaps();
+  } else {
+    state.thresholdTimer = window.setTimeout(refreshThresholdMaps, 160);
+  }
+}
+
+async function refreshThresholdMaps() {
+  const boxes = Array.from(document.querySelectorAll("[data-slot-box]"));
+  const requests = [];
+
+  for (const box of boxes) {
+    const bundleKey = box.dataset.bundleKey;
+    const forecasts = {};
+    let hasAnyForecast = false;
+    for (const row of box.querySelectorAll(".comp-input-row")) {
+      const indKey = row.dataset.indicator;
+      const val = row.querySelector('[data-field="forecast"]')?.value.trim() || "";
+      forecasts[indKey] = val === "" ? null : val;
+      if (val !== "") hasAnyForecast = true;
+    }
+    if (hasAnyForecast) {
+      requests.push({
+        bundle_key: bundleKey,
+        forecasts,
+        market_regime: $("select-regime").value,
+        macro_multiplier: $("input-multiplier").value.trim() || "1.0",
+        force_multiplier: $("chk-force-multiplier").checked,
+      });
+    }
+  }
+
+  const emptyEl = $("threshold-empty");
+  const listEl = $("threshold-list");
+
+  if (!requests.length) {
+    emptyEl.hidden = false;
+    listEl.hidden = true;
+    listEl.innerHTML = "";
+    return;
+  }
+
+  const reqSeq = ++state.thresholdReqSeq;
+  const settled = await Promise.allSettled(
+    requests.map((body) =>
+      apiFetchJson("/api/thresholds", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      })
+    )
+  );
+
+  if (reqSeq !== state.thresholdReqSeq) return; // Abaikan respons usang
+
+  const validMaps = settled
+    .filter((r) => r.status === "fulfilled")
+    .map((r) => r.value);
+
+  if (!validMaps.length) {
+    emptyEl.hidden = false;
+    listEl.hidden = true;
+    listEl.innerHTML = "";
+    return;
+  }
+
+  emptyEl.hidden = true;
+  listEl.hidden = false;
+  listEl.innerHTML = validMaps
+    .map((tm) => {
+      const warns = (tm.warnings || [])
+        .map((w) => `<div class="inline-alert">! ${escapeHtml(w)}</div>`)
+        .join("");
+      const foot = tm.footnote
+        ? `<p class="threshold-footnote">${escapeHtml(tm.footnote)}</p>`
+        : "";
+      const polHint =
+        tm.anchor_polarity < 0
+          ? "Polaritas Terbalik (Angka naik = Bullish XAU)"
+          : "Polaritas Searah USD (Angka naik = Bearish XAU)";
+
+      return `
+        <div class="threshold-item">
+          <div class="threshold-item-head">
+            <span class="threshold-anchor-name">${escapeHtml(tm.anchor_display_name)}</span>
+            <span class="threshold-fcst-tag mono">Fcst ${escapeHtml(tm.anchor_forecast_display)} &bull; M=${escapeHtml(tm.effective_multiplier)}x</span>
+          </div>
+          <div class="trigger-bar" aria-label="Peta Ambang Pemicu ${escapeHtml(tm.anchor_display_name)}">
+            <div class="trigger-zone zone-buy">
+              <span class="zone-title">BUY XAUUSD</span>
+              <span class="zone-value">${escapeHtml(tm.buy_label)}</span>
+              <span class="zone-sub">${escapeHtml(tm.strong_buy_label)}</span>
+            </div>
+            <div class="trigger-zone zone-neutral">
+              <span class="zone-title">ZONA NETRAL / SKIP</span>
+              <span class="zone-value">${escapeHtml(tm.neutral_range_label)}</span>
+              <span class="zone-sub">Ambang -${escapeHtml(tm.bullish_threshold)} / +${escapeHtml(tm.bearish_threshold)}</span>
+            </div>
+            <div class="trigger-zone zone-sell">
+              <span class="zone-title">SELL XAUUSD</span>
+              <span class="zone-value">${escapeHtml(tm.sell_label)}</span>
+              <span class="zone-sub">${escapeHtml(tm.strong_sell_label)}</span>
+            </div>
+          </div>
+          <div class="comp-meta-sub" style="margin-top:0.45rem;">${escapeHtml(polHint)}</div>
+          ${warns ? `<div class="inline-alerts">${warns}</div>` : ""}
+          ${foot}
+        </div>
+      `;
+    })
+    .join("");
+}
+
+// ============================================================================
+// Evaluasi Skor (T+0) & Confluence vs. Maximum Surprise
+// ============================================================================
 function collectScorePayload({ allowImplausible = false } = {}) {
-  const mode = $("calc-mode").value;
   const boxes = Array.from(document.querySelectorAll("[data-slot-box]"));
   const bundlesPayload = boxes.map((box) => {
     const bundleKey = box.dataset.bundleKey;
@@ -397,11 +821,14 @@ function collectScorePayload({ allowImplausible = false } = {}) {
     return { bundle_key: bundleKey, readings };
   });
 
-  if (mode === "simultaneous" && bundlesPayload.length === 2) {
+  if (state.evalMode === "simultaneous" && bundlesPayload.length === 2) {
     if (bundlesPayload[0].bundle_key === bundlesPayload[1].bundle_key) {
-      throw new Error("Pilih dua paket berita yang berbeda untuk mode Rilis Serentak [SERENTAK].");
+      throw new Error("Pilih dua paket berita yang berbeda untuk mode Serentak [2 Paket].");
     }
   }
+
+  const preBias =
+    state.evalMode === "pillar" ? computePrereleaseSummary(state.activePillarKey).code : "UNSET";
 
   const base = {
     market_regime: $("select-regime").value,
@@ -409,6 +836,7 @@ function collectScorePayload({ allowImplausible = false } = {}) {
     force_multiplier: $("chk-force-multiplier").checked,
     dry_run: $("chk-dry-run").checked,
     allow_implausible: allowImplausible,
+    pre_release_bias: preBias,
   };
 
   if (bundlesPayload.length > 1) {
@@ -421,9 +849,6 @@ function collectScorePayload({ allowImplausible = false } = {}) {
   };
 }
 
-// ============================================================================
-// Evaluasi Skor & Render Dashboard Hasil
-// ============================================================================
 async function submitScore({ allowImplausible = false } = {}) {
   let payload;
   try {
@@ -446,12 +871,9 @@ async function submitScore({ allowImplausible = false } = {}) {
     state.lastScorePayload = payload;
     state.lastScoreResponse = data;
     renderScoringOutput(data);
-    showToast("Sinyal XAUUSD berhasil dihitung dengan presisi Decimal.", "success", 2800);
+    showToast("Sinyal XAUUSD dihitung dengan presisi Decimal.", "success", 2600);
   } catch (err) {
-    if (
-      err.status === 422 &&
-      err.payload?.detail?.code === "PLAUSIBILITY_CONFIRMATION_REQUIRED"
-    ) {
+    if (err.status === 422 && err.payload?.detail?.code === "PLAUSIBILITY_CONFIRMATION_REQUIRED") {
       openPlausibilityModal(err.payload.detail.alerts || []);
     } else {
       showToast(err.message, "error");
@@ -464,18 +886,35 @@ async function submitScore({ allowImplausible = false } = {}) {
 
 function openPlausibilityModal(alerts) {
   const dialog = $("dialog-plausibility");
-  const list = $("plaus-alerts-list");
-  list.innerHTML = alerts
+  $("plaus-alerts-list").innerHTML = alerts
     .map((a) => `<li>${escapeHtml(a.message)}</li>`)
     .join("");
   dialog.showModal();
+}
+
+function renderConfluenceHtml(confluence) {
+  if (!confluence) return "";
+  let cardClass = "confluence-card";
+  let pillClass = "pill-slate";
+  if (confluence.tag_key === "HIGH_CONFLUENCE") {
+    cardClass += " conf-high";
+    pillClass = "pill-green";
+  } else if (confluence.tag_key === "MAXIMUM_SURPRISE") {
+    cardClass += " conf-surprise";
+    pillClass = "pill-violet";
+  }
+  return `
+    <div class="${cardClass}">
+      <span class="pill ${pillClass}">${escapeHtml(confluence.tag)}</span>
+      <span class="confluence-msg">${escapeHtml(confluence.message)}</span>
+    </div>
+  `;
 }
 
 function renderScoringOutput(data) {
   $("result-empty").hidden = true;
   $("result-content").hidden = false;
 
-  // 1. Banner Lintas-Paket bila [SERENTAK]
   const crossPanel = $("cross-bundle-panel");
   if (data.cross_bundle) {
     crossPanel.hidden = false;
@@ -486,8 +925,7 @@ function renderScoringOutput(data) {
     crossPanel.innerHTML = `
       <div class="signal-headline">STATUS LINTAS-PAKET [SERENTAK]: ${escapeHtml(data.cross_bundle.status)}</div>
       <p class="signal-subline">${escapeHtml(
-        data.cross_bundle.conflict_summary ||
-          "Kedua paket serentak telah dievaluasi dalam satu sesi rilis."
+        data.cross_bundle.conflict_summary || "Kedua paket serentak telah dievaluasi."
       )}</p>
       ${warnsHtml ? `<div class="inline-alerts">${warnsHtml}</div>` : ""}
     `;
@@ -496,7 +934,6 @@ function renderScoringOutput(data) {
     crossPanel.innerHTML = "";
   }
 
-  // 2. Kartu Hasil Per Paket
   const listEl = $("scored-results-list");
   listEl.innerHTML = data.results
     .map((res, idx) => {
@@ -548,12 +985,14 @@ function renderScoringOutput(data) {
               Skor Akhir: <strong class="mono">${escapeHtml(res.final_composite_signed)}</strong> &bull;
               Kekuatan: <strong>${escapeHtml(res.magnitude_label)}</strong>
             </p>
-            <p class="field-hint" style="margin-top:0.3rem;color:var(--text-secondary);">
-              Regime: ${escapeHtml(res.market_regime_label)}
+            <p class="field-hint" style="margin-top:0.25rem;color:var(--text-secondary);">
+              ${escapeHtml(res.market_regime_label)}
               (SELL &gt;= +${escapeHtml(res.regime_bearish_threshold)} | BUY &lt;= -${escapeHtml(res.regime_bullish_threshold)})
               &bull; ${escapeHtml(res.timestamp_wib)}
             </p>
           </div>
+
+          ${renderConfluenceHtml(res.confluence)}
 
           <div class="score-metrics">
             <div class="metric-tile">
@@ -597,15 +1036,11 @@ function renderScoringOutput(data) {
     })
     .join("");
 
-  // 3. Render Checklist 4-Poin Interaktif
   renderInteractiveChecklist(data.checklist || state.metadata?.checklist || []);
 
-  // 4. Tombol Simpan Jurnal mengikuti dry_run
   const saveBtn = $("btn-save-journal");
   saveBtn.disabled = Boolean(data.dry_run);
-  saveBtn.textContent = data.dry_run
-    ? "Simpan Jurnal Diblokir (Dry-Run)"
-    : "Simpan ke Jurnal Kalibrasi";
+  saveBtn.textContent = data.dry_run ? "Simpan Diblokir (Dry-Run)" : "Simpan ke Jurnal";
 }
 
 function renderInteractiveChecklist(items) {
@@ -627,15 +1062,10 @@ function renderInteractiveChecklist(items) {
     const done = all.filter((c) => c.checked).length;
     const pill = $("checklist-progress");
     pill.textContent = `${done} / ${all.length} Selesai`;
-    pill.className = done === all.length && all.length > 0 ? "pill pill-green" : "pill pill-muted";
-    all.forEach((c) => {
-      c.closest(".check-item")?.classList.toggle("checked", c.checked);
-    });
+    pill.className = done === all.length && all.length > 0 ? "pill pill-green" : "pill pill-slate";
+    all.forEach((c) => c.closest(".check-item")?.classList.toggle("checked", c.checked));
   };
-
-  container.querySelectorAll(".pre-exec-check").forEach((box) => {
-    box.addEventListener("change", updateProgress);
-  });
+  container.querySelectorAll(".pre-exec-check").forEach((box) => box.addEventListener("change", updateProgress));
   updateProgress();
 }
 
@@ -643,8 +1073,7 @@ function renderInteractiveChecklist(items) {
 // Pengiriman Telegram + PIN Modal
 // ============================================================================
 function requestTelegramSend(mode = "score") {
-  const dryRun = $("chk-dry-run").checked;
-  if (dryRun) {
+  if ($("chk-dry-run").checked) {
     showToast("Mode Latihan (Dry-Run) aktif: pengiriman Telegram diblokir.", "warning");
     return;
   }
@@ -652,12 +1081,10 @@ function requestTelegramSend(mode = "score") {
     showToast("Hitung sinyal terlebih dahulu sebelum mengirim ke Telegram.", "warning");
     return;
   }
-
   state.pendingTelegramMode = mode;
   if (state.health?.pin_required) {
-    const dialog = $("dialog-pin");
     $("input-access-pin").value = "";
-    dialog.showModal();
+    $("dialog-pin").showModal();
   } else {
     dispatchTelegramNotification(mode, "");
   }
@@ -665,10 +1092,7 @@ function requestTelegramSend(mode = "score") {
 
 async function dispatchTelegramNotification(mode, accessPin) {
   const headers = { "Content-Type": "application/json" };
-  if (accessPin) {
-    headers["X-Access-Pin"] = accessPin;
-  }
-
+  if (accessPin) headers["X-Access-Pin"] = accessPin;
   const body =
     mode === "test"
       ? { mode: "test", dry_run: $("chk-dry-run").checked }
@@ -680,35 +1104,24 @@ async function dispatchTelegramNotification(mode, accessPin) {
       headers,
       body: JSON.stringify(body),
     });
-    if (res.sent) {
-      showToast(res.message || "Terkirim ke Telegram.", "success");
-    } else if (res.dry_run) {
-      showToast(res.message, "warning");
-    } else {
-      showToast(res.error || res.message || "Telegram tidak terkirim.", "error");
-    }
+    if (res.sent) showToast(res.message || "Terkirim ke Telegram.", "success");
+    else if (res.dry_run) showToast(res.message, "warning");
+    else showToast(res.error || res.message || "Telegram tidak terkirim.", "error");
   } catch (err) {
     showToast(err.message, "error");
   }
 }
 
 // ============================================================================
-// Tab 2: Jadwal Berita USD (XAUUSD) & Pre-Fill Otomatis
+// Tab 2: Jadwal Berita USD & Pre-Fill Otomatis
 // ============================================================================
 function impactBadgeHtml(category, label) {
-  if (category === "QUALITATIVE_HIGH") {
-    return `<span class="pill pill-purple">${escapeHtml(label)}</span>`;
+  if (category === "QUALITATIVE_HIGH") return `<span class="pill pill-violet">${escapeHtml(label)}</span>`;
+  if (category === "NUMERIC_BUNDLE") return `<span class="pill pill-red">${escapeHtml(label)}</span>`;
+  if (category === "BANK_HOLIDAY" || category === "SECONDARY_MACRO") {
+    return `<span class="pill pill-amber">${escapeHtml(label)}</span>`;
   }
-  if (category === "NUMERIC_BUNDLE") {
-    return `<span class="pill pill-red">${escapeHtml(label)}</span>`;
-  }
-  if (category === "BANK_HOLIDAY") {
-    return `<span class="pill pill-yellow">${escapeHtml(label)}</span>`;
-  }
-  if (category === "SECONDARY_MACRO") {
-    return `<span class="pill pill-yellow">${escapeHtml(label)}</span>`;
-  }
-  return `<span class="pill pill-muted">${escapeHtml(label)}</span>`;
+  return `<span class="pill pill-slate">${escapeHtml(label)}</span>`;
 }
 
 function updateThinLiquidityBanner(detected, alertText) {
@@ -732,43 +1145,39 @@ async function loadUsdSchedule(forceRefresh = false) {
     );
     state.usdSchedule = data;
     updateThinLiquidityBanner(data.thin_liquidity_detected, data.thin_liquidity_alert);
+    // Segarkan auto-hint ADP pada Pilar Tenaga Kerja bila tersedia
+    if (state.activePillarKey === "LABOR") renderPrereleasePanel();
 
-    const cacheTxt = data.from_cache
-      ? data.is_stale_cache
-        ? "CACHE LAMA"
-        : "CACHE"
-      : "LIVE";
+    const cacheTxt = data.from_cache ? (data.is_stale_cache ? "CACHE LAMA" : "CACHE") : "LIVE";
     $("usd-schedule-meta").textContent =
       `Provider: ${data.provider.toUpperCase()} (${cacheTxt})` +
       (data.fetched_at_wib ? ` • Pembaruan: ${data.fetched_at_wib}` : "");
 
     const warnBox = $("usd-warnings-box");
-    if (data.warnings?.length) {
-      warnBox.hidden = false;
-      warnBox.innerHTML = data.warnings
-        .map((w) => `<div class="inline-alert">! ${escapeHtml(w)}</div>`)
-        .join("");
-    } else {
-      warnBox.hidden = true;
-    }
+    warnBox.hidden = !data.warnings?.length;
+    warnBox.innerHTML = (data.warnings || [])
+      .map((w) => `<div class="inline-alert">! ${escapeHtml(w)}</div>`)
+      .join("");
 
     const concBox = $("usd-concurrent-box");
-    if (data.concurrent_warnings?.length) {
-      concBox.hidden = false;
-      concBox.innerHTML = data.concurrent_warnings
-        .map((w) => `<div class="inline-alert">! ${escapeHtml(w)}</div>`)
-        .join("");
-    } else {
-      concBox.hidden = true;
-    }
+    concBox.hidden = !data.concurrent_warnings?.length;
+    concBox.innerHTML = (data.concurrent_warnings || [])
+      .map((w) => `<div class="inline-alert">! ${escapeHtml(w)}</div>`)
+      .join("");
 
     if (!data.events.length) {
       tbody.innerHTML = `<tr><td colspan="7" class="table-placeholder">Tidak ada jadwal berita USD relevan XAUUSD pada periode ini.</td></tr>`;
     } else {
       tbody.innerHTML = data.events
         .map((evt) => {
+          const isAllDay = evt.is_all_day || evt.category === "BANK_HOLIDAY";
+          const timeHtml = isAllDay
+            ? `<div><strong>Sepanjang Hari (All Day)</strong></div>`
+            : `<div>${escapeHtml(evt.timestamp_wib.replace(":00 WIB", " WIB"))}</div>
+               <div class="comp-meta-sub">${escapeHtml(evt.timestamp_et.replace(":00 ", " "))}</div>`;
+
           const serentakBadge = evt.is_concurrent
-            ? ` <span class="pill pill-yellow">[SERENTAK]</span>`
+            ? ` <span class="pill pill-amber">[SERENTAK]</span>`
             : "";
           const enrichedNote = evt.enriched_from
             ? `<div class="comp-meta-sub">Dilengkapi dari ${escapeHtml(evt.enriched_from)}</div>`
@@ -778,16 +1187,11 @@ async function loadUsdSchedule(forceRefresh = false) {
             ? `<button type="button" class="btn btn-secondary btn-xs btn-load-event" data-bundle="${escapeHtml(
                 evt.bundle_key
               )}" data-concurrent="${escapeHtml((evt.concurrent_bundles || []).join(","))}">Muat ke Kalkulator</button>`
-            : `<span class="comp-meta-sub">${
-                evt.category === "QUALITATIVE_HIGH" ? "Event-Risk" : "-"
-              }</span>`;
+            : `<span class="comp-meta-sub">${evt.category === "QUALITATIVE_HIGH" ? "Event-Risk" : "-"}</span>`;
 
           return `
             <tr>
-              <th scope="row" class="mono">
-                <div>${escapeHtml(evt.timestamp_wib.replace(":00 WIB", " WIB"))}</div>
-                <div class="comp-meta-sub">${escapeHtml(evt.timestamp_et.replace(":00 ", " "))}</div>
-              </th>
+              <th scope="row" class="mono">${timeHtml}</th>
               <td data-label="Berita USD">
                 <div><strong>${escapeHtml(evt.title)}</strong>${serentakBadge}</div>
                 ${enrichedNote}
@@ -809,7 +1213,7 @@ async function loadUsdSchedule(forceRefresh = false) {
             .split(",")
             .map((s) => s.trim())
             .filter(Boolean);
-          loadBundleFromScheduleIntoCalculator(bKey, concurrent);
+          loadBundleFromScheduleIntoWorkstation(bKey, concurrent);
         });
       });
     }
@@ -817,12 +1221,10 @@ async function loadUsdSchedule(forceRefresh = false) {
     const notes = [];
     if (data.hidden_ignored_count > 0) {
       notes.push(
-        `${data.hidden_ignored_count} berita kebisingan non-XAUUSD (Crude Oil/Gas/energi) disembunyikan. Centang "Tampilkan Semua Berita" untuk melihatnya.`
+        `${data.hidden_ignored_count} berita kebisingan non-XAUUSD (Crude Oil/Gas/energi) disembunyikan.`
       );
     }
-    notes.push(
-      "Event Kualitatif (FOMC/FED) ditampilkan sebagai peringatan event-risk dan tidak dimasukkan ke rumus Z-Score numerik."
-    );
+    notes.push("Event Kualitatif (FOMC/FED) ditampilkan sebagai event-risk dan tidak dihitung dengan Z-Score numerik.");
     $("usd-schedule-footer").textContent = notes.join(" ");
   } catch (err) {
     tbody.innerHTML = `<tr><td colspan="7" class="table-placeholder">Gagal memuat jadwal: ${escapeHtml(err.message)}</td></tr>`;
@@ -838,11 +1240,8 @@ function buildPrefillMapFromSchedule(schedule, bundleKeys) {
   const targetIndicators = new Set();
   for (const bk of bundleKeys) {
     const spec = findBundleSpec(bk);
-    if (spec) {
-      spec.components.forEach((c) => targetIndicators.add(c.indicator_key));
-    } else if (bk.startsWith("SINGLE_RELEASE:")) {
-      targetIndicators.add(bk.split(":")[1]);
-    }
+    if (spec) spec.components.forEach((c) => targetIndicators.add(c.indicator_key));
+    else if (bk.startsWith("SINGLE_RELEASE:")) targetIndicators.add(bk.split(":")[1]);
   }
 
   const graceCutoffMs = Date.now() - 2 * 60 * 60 * 1000;
@@ -856,44 +1255,44 @@ function buildPrefillMapFromSchedule(schedule, bundleKeys) {
     };
     const evtMs = Date.parse(evt.timestamp_utc);
     if (!Number.isNaN(evtMs) && evtMs >= graceCutoffMs) {
-      if (!(evt.indicator_key in prefill)) {
-        prefill[evt.indicator_key] = entry;
-      }
+      if (!(evt.indicator_key in prefill)) prefill[evt.indicator_key] = entry;
     } else {
       fallbackPast[evt.indicator_key] = entry;
     }
   }
-
   for (const [k, v] of Object.entries(fallbackPast)) {
-    if (!(k in prefill)) {
-      prefill[k] = v;
-    }
+    if (!(k in prefill)) prefill[k] = v;
   }
   return prefill;
 }
 
-function loadBundleFromScheduleIntoCalculator(primaryBundleKey, concurrentBundles = []) {
+function loadBundleFromScheduleIntoWorkstation(primaryBundleKey, concurrentBundles = []) {
   const distinct = Array.from(new Set([primaryBundleKey, ...concurrentBundles])).filter((k) =>
     Boolean(findBundleSpec(k))
   );
+  const prefillMap = buildPrefillMapFromSchedule(state.usdSchedule, distinct);
+
   if (distinct.length >= 2) {
-    $("calc-mode").value = "simultaneous";
-    updateModeVisibility();
     $("select-bundle-1").value = distinct[0];
     $("select-bundle-2").value = distinct[1];
+    setEvalMode("simultaneous", { prefillMap });
   } else {
-    $("calc-mode").value = "bundle";
-    updateModeVisibility();
-    $("select-bundle-1").value = primaryBundleKey;
+    const targetPillar = getPillarForBundle(primaryBundleKey) || state.activePillarKey;
+    state.evalMode = "pillar";
+    document.querySelectorAll(".seg-btn").forEach((btn) => {
+      btn.setAttribute("aria-pressed", btn.dataset.mode === "pillar" ? "true" : "false");
+    });
+    $("pillar-selector-wrap").hidden = false;
+    $("simultaneous-selector-wrap").hidden = true;
+    $("single-selector-wrap").hidden = true;
+    selectPillar(targetPillar, { bundleKey: primaryBundleKey, prefillMap });
   }
 
-  const prefillMap = buildPrefillMapFromSchedule(state.usdSchedule, distinct);
-  renderCalculatorInputs(prefillMap);
-  activateTab("tab-calculator");
+  activateTab("tab-workstation");
   showToast(
     distinct.length >= 2
-      ? `Paket serentak (${distinct.join(" + ")}) dimuat ke Kalkulator.`
-      : `Paket ${primaryBundleKey} dimuat dengan pre-fill Forecast & Previous.`,
+      ? `Paket serentak (${distinct.join(" + ")}) dimuat & Peta Ambang diperbarui.`
+      : `Pilar & paket ${primaryBundleKey} dimuat dengan pre-fill & Peta Ambang live.`,
     "success"
   );
 }
@@ -902,21 +1301,17 @@ async function handlePrefillFromScheduleClick() {
   const btn = $("btn-prefill-schedule");
   btn.disabled = true;
   try {
-    if (!state.usdSchedule) {
-      await loadUsdSchedule(false);
-    }
+    if (!state.usdSchedule) await loadUsdSchedule(false);
     const specs = getActiveBundleSpecsForForm();
     const keys = specs.map((s) => s.key);
     const prefillMap = buildPrefillMapFromSchedule(state.usdSchedule, keys);
     const foundCount = Object.keys(prefillMap).length;
     renderCalculatorInputs(prefillMap);
+    scheduleThresholdUpdate(true);
     if (foundCount > 0) {
-      showToast(`Berhasil mengisi otomatis ${foundCount} indikator dari jadwal USD.`, "success");
+      showToast(`Berhasil mengisi otomatis ${foundCount} indikator & Peta Ambang live.`, "success");
     } else {
-      showToast(
-        "Belum ada jadwal minggu ini untuk paket terpilih; silakan isi Forecast secara manual.",
-        "warning"
-      );
+      showToast("Belum ada jadwal minggu ini untuk paket terpilih; ketik Forecast secara manual.", "warning");
     }
   } finally {
     btn.disabled = false;
@@ -938,7 +1333,6 @@ function renderRadarCurrencyPills() {
     `
     )
     .join("");
-
   bar.querySelectorAll(".filter-pill").forEach((pill) => {
     pill.addEventListener("click", () => {
       state.radarCurrency = pill.dataset.curr;
@@ -967,14 +1361,10 @@ async function loadNonUsdRadar(forceRefresh = false) {
       }` + (data.fetched_at_wib ? ` • Pembaruan: ${data.fetched_at_wib}` : "");
 
     const warnBox = $("radar-warnings-box");
-    if (data.warnings?.length) {
-      warnBox.hidden = false;
-      warnBox.innerHTML = data.warnings
-        .map((w) => `<div class="inline-alert">! ${escapeHtml(w)}</div>`)
-        .join("");
-    } else {
-      warnBox.hidden = true;
-    }
+    warnBox.hidden = !data.warnings?.length;
+    warnBox.innerHTML = (data.warnings || [])
+      .map((w) => `<div class="inline-alert">! ${escapeHtml(w)}</div>`)
+      .join("");
 
     if (!data.events.length) {
       tbody.innerHTML = `<tr><td colspan="7" class="table-placeholder">Tidak ada berita Non-USD untuk filter saat ini.</td></tr>`;
@@ -983,7 +1373,7 @@ async function loadNonUsdRadar(forceRefresh = false) {
 
     tbody.innerHTML = data.events
       .map((evt) => {
-        const impClass = evt.impact_label_id === "TINGGI" ? "pill-red" : "pill-yellow";
+        const impClass = evt.impact_label_id === "TINGGI" ? "pill-red" : "pill-amber";
         const pairsHtml = evt.affected_pairs
           .map((p) => `<span class="pair-chip mono">${escapeHtml(p)}</span>`)
           .join("");
@@ -1038,44 +1428,51 @@ function saveCurrentResultToJournal() {
     showToast("Mode Latihan (Dry-Run) aktif: penyimpanan jurnal diblokir.", "warning");
     return;
   }
-  const rows = state.lastScoreResponse.journal_rows || [];
-  if (!rows.length) return;
+  const results = state.lastScoreResponse.results || [];
+  if (!results.length) return;
 
-  rows.forEach((row) => {
-    state.journalRows.unshift({ ...row });
+  results.forEach((res) => {
+    const row = { ...res.journal_row };
+    const prefix = res.confluence?.journal_prefix || "";
+    if (prefix && !String(row.Execution_Notes || "").includes(prefix)) {
+      row.Execution_Notes = row.Execution_Notes ? `${prefix} ${row.Execution_Notes}` : prefix;
+    }
+    state.journalRows.unshift(row);
   });
+
   persistJournalToStorage();
   renderJournalTable();
-  showToast(`${rows.length} baris sinyal ditambahkan ke Jurnal Kalibrasi.`, "success");
+  // Segarkan auto-read CPI/PPI pada Pilar CPI_PPI dan PCE
+  if (state.evalMode === "pillar") renderPrereleasePanel();
+  showToast(`${results.length} baris sinyal ditambahkan ke Jurnal Kalibrasi.`, "success");
 }
 
 function renderJournalTable() {
   $("journal-count-badge").textContent = String(state.journalRows.length);
 
-  // Statistik Ringkas
   const bull = state.journalRows.filter((r) => String(r.Signal_Bias).includes("BULLISH")).length;
   const bear = state.journalRows.filter((r) => String(r.Signal_Bias).includes("BEARISH")).length;
   const conf = state.journalRows.filter((r) => String(r.Signal_Bias).includes("KONFLIK")).length;
   $("journal-stats").innerHTML = `
-    <span class="pill pill-muted">Total: ${state.journalRows.length}</span>
+    <span class="pill pill-slate">Total: ${state.journalRows.length}</span>
     <span class="pill pill-green">Bullish: ${bull}</span>
     <span class="pill pill-red">Bearish: ${bear}</span>
-    <span class="pill pill-yellow">Konflik: ${conf}</span>
+    <span class="pill pill-amber">Konflik: ${conf}</span>
   `;
 
   const tbody = $("journal-tbody");
   if (!state.journalRows.length) {
-    tbody.innerHTML = `<tr><td colspan="10" class="table-placeholder">Belum ada catatan jurnal. Hitung sinyal lalu klik Simpan ke Jurnal Kalibrasi.</td></tr>`;
+    tbody.innerHTML = `<tr><td colspan="10" class="table-placeholder">Belum ada catatan jurnal. Hitung sinyal lalu klik Simpan ke Jurnal.</td></tr>`;
     return;
   }
 
   tbody.innerHTML = state.journalRows
     .map((row, idx) => {
       const bias = String(row.Signal_Bias || "");
-      let sigClass = "pill-muted";
+      let sigClass = "pill-slate";
       if (bias.includes("BULLISH")) sigClass = "pill-green";
       else if (bias.includes("BEARISH")) sigClass = "pill-red";
-      else if (bias.includes("KONFLIK")) sigClass = "pill-yellow";
+      else if (bias.includes("KONFLIK")) sigClass = "pill-amber";
 
       return `
         <tr data-j-idx="${idx}">
@@ -1092,24 +1489,12 @@ function renderJournalTable() {
             <span class="pill ${sigClass}">${escapeHtml(bias)}</span>
             <div class="comp-meta-sub">${escapeHtml(row.Magnitude || "")}</div>
           </td>
-          <td data-label="XAU 1m">
-            <input type="text" class="journal-inline-input mono" data-j-field="XAU_Move_1m" placeholder="mis. +45p" value="${escapeHtml(row.XAU_Move_1m || "")}">
-          </td>
-          <td data-label="XAU 5m">
-            <input type="text" class="journal-inline-input mono" data-j-field="XAU_Move_5m" placeholder="mis. +110p" value="${escapeHtml(row.XAU_Move_5m || "")}">
-          </td>
-          <td data-label="XAU 15m">
-            <input type="text" class="journal-inline-input mono" data-j-field="XAU_Move_15m" placeholder="mis. +180p" value="${escapeHtml(row.XAU_Move_15m || "")}">
-          </td>
-          <td data-label="Max Spread">
-            <input type="text" class="journal-inline-input mono" data-j-field="Max_Spread" placeholder="mis. 3.2" value="${escapeHtml(row.Max_Spread || "")}">
-          </td>
-          <td data-label="Catatan Eksekusi">
-            <input type="text" class="journal-inline-input notes-input" data-j-field="Execution_Notes" placeholder="Catatan kalibrasi..." value="${escapeHtml(row.Execution_Notes || "")}">
-          </td>
-          <td data-label="Hapus">
-            <button type="button" class="btn btn-danger-outline btn-xs btn-del-jrow" data-del-idx="${idx}" aria-label="Hapus baris jurnal ${idx + 1}">&times;</button>
-          </td>
+          <td data-label="XAU 1m"><input type="text" class="journal-inline-input mono" data-j-field="XAU_Move_1m" placeholder="+45p" value="${escapeHtml(row.XAU_Move_1m || "")}"></td>
+          <td data-label="XAU 5m"><input type="text" class="journal-inline-input mono" data-j-field="XAU_Move_5m" placeholder="+110p" value="${escapeHtml(row.XAU_Move_5m || "")}"></td>
+          <td data-label="XAU 15m"><input type="text" class="journal-inline-input mono" data-j-field="XAU_Move_15m" placeholder="+180p" value="${escapeHtml(row.XAU_Move_15m || "")}"></td>
+          <td data-label="Max Spread"><input type="text" class="journal-inline-input mono" data-j-field="Max_Spread" placeholder="3.2" value="${escapeHtml(row.Max_Spread || "")}"></td>
+          <td data-label="Catatan Eksekusi"><input type="text" class="journal-inline-input notes-input" data-j-field="Execution_Notes" placeholder="Catatan kalibrasi..." value="${escapeHtml(row.Execution_Notes || "")}"></td>
+          <td data-label="Hapus"><button type="button" class="btn btn-danger-outline btn-xs btn-del-jrow" data-del-idx="${idx}" aria-label="Hapus baris jurnal ${idx + 1}">&times;</button></td>
         </tr>
       `;
     })
@@ -1117,11 +1502,10 @@ function renderJournalTable() {
 
   tbody.querySelectorAll(".journal-inline-input").forEach((input) => {
     input.addEventListener("change", () => {
-      const tr = input.closest("tr");
-      const rowIdx = Number(tr.dataset.jIdx);
+      const idx = Number(input.closest("tr").dataset.jIdx);
       const field = input.dataset.jField;
-      if (state.journalRows[rowIdx]) {
-        state.journalRows[rowIdx][field] = input.value;
+      if (state.journalRows[idx]) {
+        state.journalRows[idx][field] = input.value;
         persistJournalToStorage();
       }
     });
@@ -1129,18 +1513,17 @@ function renderJournalTable() {
 
   tbody.querySelectorAll(".btn-del-jrow").forEach((btn) => {
     btn.addEventListener("click", () => {
-      const idx = Number(btn.dataset.delIdx);
-      state.journalRows.splice(idx, 1);
+      state.journalRows.splice(Number(btn.dataset.delIdx), 1);
       persistJournalToStorage();
       renderJournalTable();
-      showToast("Baris jurnal dihapus.", "info", 2200);
+      showToast("Baris jurnal dihapus.", "info", 2000);
     });
   });
 }
 
 async function exportJournalCsv() {
   if (!state.journalRows.length) {
-    showToast("Jurnal masih kosong; tidak ada baris untuk diekspor.", "warning");
+    showToast("Jurnal masih kosong.", "warning");
     return;
   }
   try {
@@ -1159,7 +1542,7 @@ async function exportJournalCsv() {
     link.click();
     link.remove();
     URL.revokeObjectURL(url);
-    showToast("File news_journal.csv (utf-8-sig, 19 kolom) berhasil diunduh.", "success");
+    showToast("news_journal.csv (utf-8-sig, 19 kolom) berhasil diunduh.", "success");
   } catch (err) {
     showToast(`Gagal mengekspor CSV: ${err.message}`, "error");
   }
@@ -1178,29 +1561,23 @@ function parseCsvText(csvText) {
       if (ch === '"' && clean[i + 1] === '"') {
         field += '"';
         i += 1;
-      } else if (ch === '"') {
-        inQuotes = false;
-      } else {
-        field += ch;
-      }
-    } else if (ch === '"') {
-      inQuotes = true;
-    } else if (ch === ",") {
+      } else if (ch === '"') inQuotes = false;
+      else field += ch;
+    } else if (ch === '"') inQuotes = true;
+    else if (ch === ",") {
       row.push(field);
       field = "";
     } else if (ch === "\r" || ch === "\n") {
       if (ch === "\r" && clean[i + 1] === "\n") i += 1;
       row.push(field);
-      if (row.some((cell) => cell.length > 0)) rows.push(row);
+      if (row.some((c) => c.length > 0)) rows.push(row);
       row = [];
       field = "";
-    } else {
-      field += ch;
-    }
+    } else field += ch;
   }
   if (field.length > 0 || row.length > 0) {
     row.push(field);
-    if (row.some((cell) => cell.length > 0)) rows.push(row);
+    if (row.some((c) => c.length > 0)) rows.push(row);
   }
   return rows;
 }
@@ -1211,7 +1588,7 @@ function handleImportCsvFile(file) {
   reader.onload = () => {
     const matrix = parseCsvText(String(reader.result || ""));
     if (matrix.length < 2) {
-      showToast("File CSV kosong atau tidak memiliki data baris.", "warning");
+      showToast("File CSV kosong atau tidak memiliki data.", "warning");
       return;
     }
     const headers = matrix[0].map((h) => h.trim());
@@ -1231,7 +1608,8 @@ function handleImportCsvFile(file) {
     state.journalRows = [...imported, ...state.journalRows];
     persistJournalToStorage();
     renderJournalTable();
-    showToast(`Berhasil mengimpor ${imported.length} baris jurnal dari CSV.`, "success");
+    if (state.evalMode === "pillar") renderPrereleasePanel();
+    showToast(`Berhasil mengimpor ${imported.length} baris jurnal.`, "success");
   };
   reader.readAsText(file, "utf-8");
 }
@@ -1239,19 +1617,80 @@ function handleImportCsvFile(file) {
 // ============================================================================
 // Bootstrap Aplikasi
 // ============================================================================
+function populateSecondarySelectors() {
+  const bundles = state.metadata.bundles;
+  const indicators = state.metadata.indicators;
+  const regimes = state.metadata.regimes;
+
+  $("select-bundle-1").innerHTML = bundles
+    .map((b) => `<option value="${escapeHtml(b.key)}">${escapeHtml(b.display_name)}</option>`)
+    .join("");
+  $("select-bundle-2").innerHTML = bundles
+    .map((b) => `<option value="${escapeHtml(b.key)}">${escapeHtml(b.display_name)}</option>`)
+    .join("");
+  $("select-bundle-1").value = "GDP_QOQ_RELEASE";
+  $("select-bundle-2").value = "INITIAL_JOBLESS_CLAIMS_RELEASE";
+
+  $("select-single-indicator").innerHTML = indicators
+    .map(
+      (i) =>
+        `<option value="${escapeHtml(i.key)}">${escapeHtml(i.display_name)} (${escapeHtml(i.category)})</option>`
+    )
+    .join("");
+
+  const selRegime = $("select-regime");
+  selRegime.innerHTML = regimes
+    .map(
+      (r) =>
+        `<option value="${escapeHtml(r.key)}">${escapeHtml(r.label_id)} (SELL &gt;= +${escapeHtml(
+          r.bearish_threshold
+        )} | BUY &lt;= -${escapeHtml(r.bullish_threshold)})</option>`
+    )
+    .join("");
+
+  if (state.health?.thin_liquidity_detected) selRegime.value = "THIN_LIQUIDITY";
+  else if (state.health?.default_regime) selRegime.value = state.health.default_regime;
+
+  if (state.health?.default_multiplier) {
+    $("input-multiplier").value = state.health.default_multiplier;
+  }
+  updateRegimeHintAndGuardrail();
+}
+
 async function bootstrap() {
   startDualClock();
   initTabs();
   initDialogClosedByFallback();
+  loadPrereleaseStore();
   loadJournalFromStorage();
 
-  // Event listeners Form Kalkulator
-  $("calc-mode").addEventListener("change", updateModeVisibility);
-  $("select-bundle-1").addEventListener("change", () => renderCalculatorInputs());
-  $("select-bundle-2").addEventListener("change", () => renderCalculatorInputs());
-  $("select-single-indicator").addEventListener("change", () => renderCalculatorInputs());
+  // Segmented mode switch
+  document.querySelectorAll(".seg-btn").forEach((btn) => {
+    btn.addEventListener("click", () => setEvalMode(btn.dataset.mode));
+  });
+
+  $("select-bundle-1").addEventListener("change", () => {
+    renderCalculatorInputs();
+    scheduleThresholdUpdate(true);
+  });
+  $("select-bundle-2").addEventListener("change", () => {
+    renderCalculatorInputs();
+    scheduleThresholdUpdate(true);
+  });
+  $("select-single-indicator").addEventListener("change", () => {
+    renderCalculatorInputs();
+    scheduleThresholdUpdate(true);
+  });
   $("select-regime").addEventListener("change", updateRegimeHintAndGuardrail);
   $("input-multiplier").addEventListener("input", updateRegimeHintAndGuardrail);
+  $("chk-force-multiplier").addEventListener("change", () => scheduleThresholdUpdate(true));
+
+  $("btn-reset-prerelease").addEventListener("click", () => {
+    delete state.prereleaseStore[state.activePillarKey];
+    savePrereleaseStore();
+    renderPrereleasePanel();
+    showToast("Data pendukung pra-rilis untuk pilar ini telah direset.", "info", 2200);
+  });
 
   $("score-form").addEventListener("submit", (event) => {
     event.preventDefault();
@@ -1259,6 +1698,7 @@ async function bootstrap() {
   });
   $("btn-reset-form").addEventListener("click", () => {
     renderCalculatorInputs();
+    scheduleThresholdUpdate(true);
     showToast("Input kalkulator direset.", "info", 1800);
   });
   $("btn-prefill-schedule").addEventListener("click", handlePrefillFromScheduleClick);
@@ -1266,21 +1706,18 @@ async function bootstrap() {
   $("btn-send-telegram").addEventListener("click", () => requestTelegramSend("score"));
   $("btn-test-telegram").addEventListener("click", () => requestTelegramSend("test"));
 
-  // Banner THIN_LIQUIDITY
   $("btn-apply-thin-regime").addEventListener("click", () => {
     $("select-regime").value = "THIN_LIQUIDITY";
     updateRegimeHintAndGuardrail();
-    activateTab("tab-calculator");
+    activateTab("tab-workstation");
     showToast("Regime THIN_LIQUIDITY (batas ±0.90) diaktifkan.", "warning");
   });
 
-  // Tab 2 & Tab 3 Controls
   $("chk-show-all-usd").addEventListener("change", () => loadUsdSchedule(false));
   $("btn-refresh-usd").addEventListener("click", () => loadUsdSchedule(true));
   $("chk-radar-medium").addEventListener("change", () => loadNonUsdRadar(false));
   $("btn-refresh-radar").addEventListener("click", () => loadNonUsdRadar(true));
 
-  // Tab 4 Jurnal Controls
   $("btn-export-csv").addEventListener("click", exportJournalCsv);
   $("input-import-csv").addEventListener("change", (e) => {
     handleImportCsvFile(e.target.files?.[0]);
@@ -1294,14 +1731,12 @@ async function bootstrap() {
     $("dialog-clear-journal").showModal();
   });
 
-  // Close Listeners untuk Native <dialog> (Reset returnValue setiap close)
+  // Native <dialog> close listeners (reset returnValue setiap close)
   const plausDialog = $("dialog-plausibility");
   plausDialog.addEventListener("close", () => {
     const choice = plausDialog.returnValue;
     plausDialog.returnValue = "";
-    if (choice === "confirm") {
-      submitScore({ allowImplausible: true });
-    }
+    if (choice === "confirm") submitScore({ allowImplausible: true });
   });
 
   const pinDialog = $("dialog-pin");
@@ -1327,40 +1762,39 @@ async function bootstrap() {
       state.journalRows = [];
       persistJournalToStorage();
       renderJournalTable();
+      if (state.evalMode === "pillar") renderPrereleasePanel();
       showToast("Seluruh catatan jurnal berhasil dihapus.", "info");
     }
   });
 
-  // Muat Metadata & Health secara paralel
   try {
-    const [bundlesMeta, health] = await Promise.all([
+    const [bundlesMeta, pillarsMeta, health] = await Promise.all([
       apiFetchJson("/api/bundles"),
+      apiFetchJson("/api/pillars"),
       apiFetchJson("/api/health"),
     ]);
     state.metadata = bundlesMeta;
+    state.pillarsMeta = pillarsMeta;
     state.health = health;
 
     const rtBadge = $("badge-runtime");
-    rtBadge.textContent = health.is_vercel
-      ? `Vercel v${health.version}`
-      : `Lokal v${health.version}`;
-    rtBadge.className = "pill pill-cyan";
+    rtBadge.innerHTML = `<span class="dot dot-cyan"></span><span>${
+      health.is_vercel ? `Vercel v${escapeHtml(health.version)}` : `Lokal v${escapeHtml(health.version)}`
+    }</span>`;
 
     const tgBadge = $("badge-telegram");
-    tgBadge.textContent = health.telegram_configured
-      ? "Telegram: Aktif"
-      : "Telegram: Belum Dikonfigurasi";
-    tgBadge.className = health.telegram_configured ? "pill pill-green" : "pill pill-yellow";
+    tgBadge.innerHTML = `<span class="dot ${health.telegram_configured ? "dot-green" : "dot-amber"}"></span><span>${
+      health.telegram_configured ? "Telegram Aktif" : "Telegram Off"
+    }</span>`;
 
-    const pinBadge = $("badge-pin");
-    pinBadge.hidden = !health.pin_required;
-    if (health.pin_required) pinBadge.className = "pill pill-purple";
+    $("badge-pin").hidden = !health.pin_required;
 
     updateThinLiquidityBanner(health.thin_liquidity_detected, health.thin_liquidity_alert);
-    populateSelectors();
+    populateSecondarySelectors();
     renderRadarCurrencyPills();
+    selectPillar("LABOR", { bundleKey: "NFP_BUNDLE" });
   } catch (err) {
-    showToast(`Gagal menginisialisasi dashboard: ${err.message}`, "error", 6000);
+    showToast(`Gagal menginisialisasi workstation: ${err.message}`, "error", 6000);
   }
 }
 
