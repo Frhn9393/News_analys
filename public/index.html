@@ -119,6 +119,47 @@
             </div>
           </div>
 
+          <!-- Compact Top "Auto-Pantau Live" Command Bar -->
+          <section id="live-command-bar" class="live-cmd-bar" data-state="WAITING" aria-label="Status Auto-Pantau Live">
+            <div class="live-cmd-left">
+              <div class="live-status-row">
+                <span id="live-status-badge" class="live-badge state-waiting">
+                  <span class="live-pulse-dot" aria-hidden="true"></span>
+                  <span id="live-status-text">MENUNGGU RILIS</span>
+                </span>
+                <span id="live-concurrent-tag" class="pill pill-amber" hidden>[SERENTAK]</span>
+                <span id="live-sync-meta" class="live-sync-meta">Belum tersinkron</span>
+              </div>
+              <div class="live-target-row">
+                <strong id="live-target-title" class="live-target-title">Memindai jadwal rilis USD terdekat...</strong>
+                <span id="live-target-time" class="live-target-time mono">--</span>
+              </div>
+            </div>
+
+            <div class="live-cmd-center">
+              <span class="countdown-label">HITUNG MUNDUR</span>
+              <span id="live-countdown" class="countdown-value mono">--j --m --d</span>
+            </div>
+
+            <div class="live-cmd-controls">
+              <label class="cmd-toggle" for="chk-auto-watch" title="Aktifkan pemantauan otomatis &amp; auto-hitung sinyal">
+                <input type="checkbox" id="chk-auto-watch" checked>
+                <span>Auto-Pantau Live</span>
+              </label>
+              <label class="cmd-toggle" for="chk-focus-output" title="Ringkas form input agar Peta Ambang &amp; Hasil Sinyal tampil paling atas">
+                <input type="checkbox" id="chk-focus-output">
+                <span>Fokus Output (Ringkas)</span>
+              </label>
+              <button type="button" id="btn-sync-live-now" class="btn btn-secondary btn-sm">
+                Sinkronkan Sekarang
+              </button>
+              <button type="button" id="btn-toggle-sound" class="btn btn-ghost btn-sm icon-sound-btn" aria-pressed="true" title="Suara Notifikasi saat data Aktual rilis">
+                <span id="sound-icon" aria-hidden="true">🔔</span>
+                <span id="sound-label">Suara</span>
+              </button>
+            </div>
+          </section>
+
           <!-- 2-Column Split Workspace (1.15fr Kiri | 0.85fr Sticky Kanan) -->
           <div class="split-workspace">
             <!-- KOLOM KIRI: Persiapan & Input -->
@@ -170,54 +211,67 @@
                       <strong id="prerelease-bias-text" class="bias-value">BELUM DIISI</strong>
                       <span id="prerelease-tally" class="bias-tally mono">0 Panas &bull; 0 Netral &bull; 0 Dingin</span>
                     </div>
-                    <button type="button" id="btn-reset-prerelease" class="btn btn-ghost btn-xs">
-                      Reset Data Pendukung
-                    </button>
+                    <div class="bias-actions">
+                      <button type="button" id="btn-auto-leading" class="btn btn-secondary btn-xs">
+                        Isi Otomatis dari Kalender
+                      </button>
+                      <button type="button" id="btn-reset-prerelease" class="btn btn-ghost btn-xs">
+                        Reset Data Pendukung
+                      </button>
+                    </div>
                   </div>
 
                   <div id="leading-indicators-list" class="leading-list"></div>
                 </div>
               </details>
 
-              <!-- TAHAP 2: Input Data Rilis (T+0) -->
-              <div class="card">
-                <div class="card-header">
-                  <div class="card-title-row">
+              <!-- TAHAP 2: Input Data Rilis (T+0) — Collapsible untuk Fokus Output -->
+              <details id="tahap2-details" class="card disclosure-card" open>
+                <summary class="disclosure-summary">
+                  <span class="summary-main">
                     <span class="step-badge">2</span>
-                    <div>
-                      <h2 class="card-title">Tahap 2: Input Data Rilis (T+0)</h2>
-                      <p class="card-desc">Format bebas US/ID: <code>0.3%</code>, <code>0,3%</code>, <code>-0,2%</code>, <code>250K</code>, <code>1.2M</code>, <code>0.0%</code>.</p>
+                    <span class="summary-title">Tahap 2: Input Data Rilis (T+0)</span>
+                    <span id="tahap2-live-badge" class="pill pill-cyan" hidden>Auto-Live</span>
+                  </span>
+                  <span id="tahap2-summary-hint" class="pill pill-slate">Input Manual / Auto-Isi</span>
+                </summary>
+                <div class="disclosure-body">
+                  <div class="tahap2-toolbar">
+                    <p class="card-desc">Format bebas US/ID: <code>0.3%</code>, <code>0,3%</code>, <code>-0,2%</code>, <code>250K</code>, <code>1.2M</code>, <code>0.0%</code>.</p>
+                    <button type="button" id="btn-prefill-schedule" class="btn btn-secondary btn-sm">
+                      Isi Otomatis dari Jadwal
+                    </button>
+                  </div>
+
+                  <form id="score-form" novalidate>
+                    <div id="bundle-inputs-container" class="bundle-inputs-stack"></div>
+
+                    <div class="auto-tg-row">
+                      <label class="checkbox-inline auto-tg-toggle" for="chk-auto-telegram">
+                        <input type="checkbox" id="chk-auto-telegram">
+                        <span>Kirim Otomatis ke Telegram saat Hitung</span>
+                      </label>
+                      <span id="auto-tg-hint" class="field-hint">Otomatis dinonaktifkan saat Mode Latihan (Dry-Run) aktif.</span>
                     </div>
-                  </div>
-                  <button type="button" id="btn-prefill-schedule" class="btn btn-secondary btn-sm">
-                    Isi Otomatis dari Jadwal
-                  </button>
+
+                    <div class="form-actions">
+                      <button type="submit" id="btn-calculate" class="btn btn-gold">
+                        Hitung Sinyal XAUUSD
+                      </button>
+                      <button type="button" id="btn-reset-form" class="btn btn-ghost">
+                        Reset Input
+                      </button>
+                      <button type="button" id="btn-test-telegram" class="btn btn-ghost">
+                        Tes Telegram
+                      </button>
+                    </div>
+                  </form>
+
+                  <p class="api-latency-note">
+                    Auto-isi menarik data resmi dari Biquote/ForexFactory (jeda alami API gratis &plusmn;15–60 detik). Anda tetap bisa mengetik angka manual kapan saja jika ingin lebih cepat.
+                  </p>
                 </div>
-
-                <form id="score-form" novalidate>
-                  <div id="bundle-inputs-container" class="bundle-inputs-stack"></div>
-
-                  <div class="auto-tg-row">
-                    <label class="checkbox-inline auto-tg-toggle" for="chk-auto-telegram">
-                      <input type="checkbox" id="chk-auto-telegram">
-                      <span>Kirim Otomatis ke Telegram saat Hitung</span>
-                    </label>
-                    <span id="auto-tg-hint" class="field-hint">Otomatis dinonaktifkan saat Mode Latihan (Dry-Run) aktif.</span>
-                  </div>
-
-                  <div class="form-actions">
-                    <button type="submit" id="btn-calculate" class="btn btn-gold">
-                      Hitung Sinyal XAUUSD
-                    </button>
-                    <button type="button" id="btn-reset-form" class="btn btn-ghost">
-                      Reset Input
-                    </button>
-                    <button type="button" id="btn-test-telegram" class="btn btn-ghost">
-                      Tes Telegram
-                    </button>
-                  </div>
-                </form>
-              </div>
+              </details>
             </div>
 
             <!-- KOLOM KANAN: Sticky Decision Panel -->

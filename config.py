@@ -104,6 +104,13 @@ SECONDARY_REGIONAL_PMI_KEYWORDS: tuple[str, ...] = (
 MAJOR_HOLIDAY_CURRENCIES: frozenset[str] = frozenset({"USD", "EUR", "GBP", "JPY"})
 BANK_HOLIDAY_KEYWORDS: tuple[str, ...] = ("bank holiday", "market holiday")
 
+# Ambang klasifikasi exact-Decimal untuk Indikator Pendukung Pra-Rilis (Tahap 1 Auto)
+LIVE_MIN_REFRESH_INTERVAL_SECONDS: int = 10
+LEADING_ADP_DIFF_THRESHOLD: Decimal = Decimal("15")  # ribuan (K)
+LEADING_CLAIMS_DIFF_THRESHOLD: Decimal = Decimal("5")  # ribuan (K), polaritas terbalik
+LEADING_JOLTS_DIFF_THRESHOLD: Decimal = Decimal("0.15")  # jutaan (M)
+LEADING_PMI_NEUTRAL_LEVEL: Decimal = Decimal("50")
+
 # ==============================================================================
 # Radar Berita Non-USD (Read-Only Volatility Awareness — Tanpa Z-Score)
 # ==============================================================================

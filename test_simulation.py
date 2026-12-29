@@ -2304,10 +2304,447 @@ def test_conflict_post_15m_guidance_and_cron_secret_redaction() -> None:
 
 
 # ==============================================================================
+# 16. Pengujian Mode Auto-Pantau Live, Rate-Limit 10s & Auto-Isi Tahap 1 (v2.3.0)
+# ==============================================================================
+def test_live_watch_waiting_and_armed_states_return_thresholds() -> None:
+    """GET /api/live-watch pada WAITING/ARMED mengembalikan prefill & ambang exact Decimal."""
+    from data_fetcher import group_events_by_timestamp
+    from models import CalendarEvent, ScheduleFetchResult
+
+    client = TestClient(fastapi_app)
+    now_armed = datetime(2026, 12, 30, 13, 10, 0, tzinfo=TZ_UTC)
+    release_ts = now_armed + timedelta(minutes=20)  # ARMED (<= 30m)
+
+    claims_evt = CalendarEvent(
+        event_id="lw-claims-armed",
+        title="Initial Jobless Claims",
+        country="USD",
+        impact="High",
+        timestamp_utc=release_ts,
+        timestamp_et=format_et(release_ts),
+        timestamp_wib=format_wib(release_ts),
+        forecast_raw="215K",
+        previous_raw="210K",
+        actual_raw="",
+        forecast=Decimal("215"),
+        previous=Decimal("210"),
+        actual=None,
+        indicator_key="INITIAL_JOBLESS_CLAIMS",
+        bundle_key="INITIAL_JOBLESS_CLAIMS_RELEASE",
+        provider="biquote",
+        category=EventCategory.NUMERIC_BUNDLE,
+        xau_impact_label="TINGGI",
+    )
+    sched = ScheduleFetchResult(
+        provider="biquote",
+        events=(claims_evt,),
+        groups=group_events_by_timestamp((claims_evt,)),
+        from_cache=True,
+        is_stale_cache=False,
+        fetched_at_utc=now_armed,
+    )
+
+    with patch("api.index.now_utc", return_value=now_armed), patch(
+        "api.index.fetch_live_enriched_schedule", return_value=sched
+    ):
+        resp_armed = client.get("/api/live-watch")
+        assert resp_armed.status_code == 200
+        d = resp_armed.json()
+        assert d["ok"] is True
+        assert d["watch_state"] == "ARMED"
+        assert d["auto_signal"] is None
+        assert d["target_event"]["primary_bundle_key"] == "INITIAL_JOBLESS_CLAIMS_RELEASE"
+        assert d["prefilled_components"]["INITIAL_JOBLESS_CLAIMS_RELEASE"]["INITIAL_JOBLESS_CLAIMS"]["forecast"] == "215"
+        tmap = d["thresholds"]["INITIAL_JOBLESS_CLAIMS_RELEASE"]
+        assert Decimal(tmap["buy_trigger_actual"]) == Decimal("221")
+        assert Decimal(tmap["sell_trigger_actual"]) == Decimal("209")
+
+    # Uji state WAITING (> 30m)
+    now_waiting = release_ts - timedelta(minutes=90)
+    with patch("api.index.now_utc", return_value=now_waiting), patch(
+        "api.index.fetch_live_enriched_schedule", return_value=sched
+    ):
+        resp_wait = client.get("/api/live-watch")
+        assert resp_wait.status_code == 200
+        assert resp_wait.json()["watch_state"] == "WAITING"
+        assert resp_wait.json()["auto_signal"] is None
+
+    # Uji state POLLING_ACTUAL (-20m..0m tanpa actual)
+    now_poll = release_ts + timedelta(minutes=2)
+    with patch("api.index.now_utc", return_value=now_poll), patch(
+        "api.index.fetch_live_enriched_schedule", return_value=sched
+    ):
+        resp_poll = client.get("/api/live-watch")
+        assert resp_poll.status_code == 200
+        assert resp_poll.json()["watch_state"] == "POLLING_ACTUAL"
+        assert resp_poll.json()["auto_signal"] is None
+
+
+def test_live_watch_actual_ready_single_and_simultaneous_autoscore() -> None:
+    """GET /api/live-watch pada ACTUAL_READY otomatis menghitung sinyal tunggal & [SERENTAK]."""
+    from data_fetcher import group_events_by_timestamp
+    from models import CalendarEvent, ScheduleFetchResult
+
+    client = TestClient(fastapi_app)
+    release_ts = datetime(2026, 12, 30, 13, 30, 0, tzinfo=TZ_UTC)
+    now_after = release_ts + timedelta(minutes=2)
+
+    # 1. Single bundle polaritas negatif: Claims 233K vs 215K -> -(18)/12 = -1.50 (BULLISH VALID KUAT)
+    claims_live = CalendarEvent(
+        event_id="lw-claims-live",
+        title="Initial Jobless Claims",
+        country="USD",
+        impact="High",
+        timestamp_utc=release_ts,
+        timestamp_et=format_et(release_ts),
+        timestamp_wib=format_wib(release_ts),
+        forecast_raw="215K",
+        previous_raw="210K",
+        actual_raw="233K",
+        forecast=Decimal("215"),
+        previous=Decimal("210"),
+        actual=Decimal("233"),
+        indicator_key="INITIAL_JOBLESS_CLAIMS",
+        bundle_key="INITIAL_JOBLESS_CLAIMS_RELEASE",
+        provider="biquote",
+        category=EventCategory.NUMERIC_BUNDLE,
+        xau_impact_label="TINGGI",
+    )
+    sched_single = ScheduleFetchResult(
+        provider="biquote",
+        events=(claims_live,),
+        groups=group_events_by_timestamp((claims_live,)),
+        from_cache=False,
+        is_stale_cache=False,
+        fetched_at_utc=now_after,
+    )
+    with patch("api.index.now_utc", return_value=now_after), patch(
+        "api.index.fetch_live_enriched_schedule", return_value=sched_single
+    ):
+        r_single = client.get("/api/live-watch", params={"pre_release_bias": "DOVISH"})
+        assert r_single.status_code == 200
+        ds = r_single.json()
+        assert ds["watch_state"] == "ACTUAL_READY"
+        assert ds["auto_signal"] is not None
+        assert ds["auto_signal"]["is_simultaneous"] is False
+        prim = ds["auto_signal"]["primary_result"]
+        assert prim["final_composite"] == "-1.5000"
+        assert prim["signal_key"] == "BULLISH"
+        assert prim["magnitude_label"] == "KUAT"
+        assert prim["confluence"]["tag"] == "HIGH CONFLUENCE"
+
+    # 2. Simultaneous [SERENTAK]: GDP panas (+1.00) vs Claims lemah (-1.50) -> CROSS_CONFLICT
+    gdp_live = CalendarEvent(
+        event_id="lw-gdp-live",
+        title="Advance GDP q/q",
+        country="USD",
+        impact="High",
+        timestamp_utc=release_ts,
+        timestamp_et=format_et(release_ts),
+        timestamp_wib=format_wib(release_ts),
+        forecast_raw="3.0%",
+        previous_raw="2.8%",
+        actual_raw="3.3%",
+        forecast=Decimal("3.0"),
+        previous=Decimal("2.8"),
+        actual=Decimal("3.3"),
+        indicator_key="GDP_QOQ",
+        bundle_key="GDP_QOQ_RELEASE",
+        provider="biquote",
+        category=EventCategory.NUMERIC_BUNDLE,
+        xau_impact_label="TINGGI",
+    )
+    sched_sim = ScheduleFetchResult(
+        provider="biquote",
+        events=(gdp_live, claims_live),
+        groups=group_events_by_timestamp((gdp_live, claims_live)),
+        from_cache=False,
+        is_stale_cache=False,
+        fetched_at_utc=now_after,
+    )
+    with patch("api.index.now_utc", return_value=now_after), patch(
+        "api.index.fetch_live_enriched_schedule", return_value=sched_sim
+    ):
+        r_sim = client.get("/api/live-watch")
+        assert r_sim.status_code == 200
+        dsim = r_sim.json()
+        assert dsim["watch_state"] == "ACTUAL_READY"
+        assert dsim["target_event"]["is_concurrent"] is True
+        assert dsim["auto_signal"]["is_simultaneous"] is True
+        assert dsim["auto_signal"]["cross_bundle"]["has_cross_conflict"] is True
+        assert dsim["auto_signal"]["cross_bundle"]["status"] == "KONFLIK LINTAS-PAKET (TUNGGU 15 MENIT)"
+
+
+def test_live_watch_qualitative_fomc_returns_qualitative_only() -> None:
+    """Target kualitatif FOMC mengembalikan QUALITATIVE_ONLY tanpa crash Z-Score."""
+    from data_fetcher import group_events_by_timestamp
+    from models import CalendarEvent, ScheduleFetchResult
+
+    client = TestClient(fastapi_app)
+    now_utc_dt = datetime(2026, 12, 30, 18, 45, 0, tzinfo=TZ_UTC)
+    fomc_ts = now_utc_dt + timedelta(minutes=15)
+
+    fomc_evt = CalendarEvent(
+        event_id="lw-fomc",
+        title="FOMC Meeting Minutes",
+        country="USD",
+        impact="High",
+        timestamp_utc=fomc_ts,
+        timestamp_et=format_et(fomc_ts),
+        timestamp_wib=format_wib(fomc_ts),
+        forecast_raw="",
+        previous_raw="",
+        actual_raw="",
+        forecast=None,
+        previous=None,
+        actual=None,
+        indicator_key=None,
+        bundle_key="FOMC_FED",
+        provider="forexfactory",
+        category=EventCategory.QUALITATIVE_HIGH,
+        xau_impact_label="TINGGI (KUALITATIF)",
+    )
+    sched = ScheduleFetchResult(
+        provider="forexfactory",
+        events=(fomc_evt,),
+        groups=group_events_by_timestamp((fomc_evt,)),
+        from_cache=True,
+        is_stale_cache=False,
+        fetched_at_utc=now_utc_dt,
+    )
+
+    with patch("api.index.now_utc", return_value=now_utc_dt), patch(
+        "api.index.fetch_live_enriched_schedule", return_value=sched
+    ):
+        resp = client.get("/api/live-watch")
+        assert resp.status_code == 200
+        d = resp.json()
+        assert d["watch_state"] == "QUALITATIVE_ONLY"
+        assert d["auto_signal"] is None
+        assert d["thresholds"] == {}
+        assert d["qualitative_guidance"] is not None
+        assert "15 menit" in d["qualitative_guidance"]["protocol"]
+
+
+def test_fetch_live_enriched_schedule_rate_limit_guard_10s() -> None:
+    """Guard 10 detik mencegah hit HTTP ganda ke Biquote meski force_refresh=True."""
+    from data_fetcher import fetch_live_enriched_schedule
+
+    clear_memory_cache()
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        base_dir = Path(tmp_dir)
+        test_settings = load_settings(base_dir=base_dir)
+        sample_bq = [
+            {
+                "id": "rl-1",
+                "time": "2026-12-30T13:30:00Z",
+                "countryCode": "US",
+                "currency": "USD",
+                "name": "Initial Jobless Claims",
+                "importance": "high",
+                "unit": "none",
+                "multiplier": "thousands",
+                "actual": None,
+                "forecast": 215,
+                "previous": 210,
+            }
+        ]
+        mock_bq_resp = MagicMock()
+        mock_bq_resp.status_code = 200
+        mock_bq_resp.json.return_value = sample_bq
+
+        mock_ff_resp = MagicMock()
+        mock_ff_resp.status_code = 200
+        mock_ff_resp.json.return_value = []
+
+        def fake_get(url: str, *args: Any, **kwargs: Any) -> MagicMock:
+            _ = (args, kwargs)
+            return mock_bq_resp if "biquote" in url else mock_ff_resp
+
+        t0 = datetime(2026, 12, 30, 13, 25, 0, tzinfo=TZ_UTC)
+        with patch("requests.Session.get", side_effect=fake_get) as mock_get:
+            # 1. Panggilan pertama (t0): memanggil Biquote + FF (1x masing-masing)
+            fetch_live_enriched_schedule(
+                test_settings, force_refresh=True, min_refresh_interval_sec=10, reference_utc=t0
+            )
+            calls_after_first = mock_get.call_count
+            bq_calls_first = sum(1 for c in mock_get.call_args_list if "biquote" in str(c))
+            assert bq_calls_first == 1
+
+            # 2. Panggilan kedua t0+4s dengan force_refresh=True -> DITAHAN guard 10 detik (0 hit Biquote baru!)
+            snap_throttled = fetch_live_enriched_schedule(
+                test_settings,
+                force_refresh=True,
+                min_refresh_interval_sec=10,
+                reference_utc=t0 + timedelta(seconds=4),
+            )
+            assert snap_throttled.from_cache is True
+            assert mock_get.call_count == calls_after_first
+
+            # 3. Panggilan ketiga t0+12s dengan force_refresh=True -> LOLOS guard 10 detik (hit Biquote ke-2)
+            fetch_live_enriched_schedule(
+                test_settings,
+                force_refresh=True,
+                min_refresh_interval_sec=10,
+                reference_utc=t0 + timedelta(seconds=12),
+            )
+            bq_calls_after = sum(1 for c in mock_get.call_args_list if "biquote" in str(c))
+            assert bq_calls_after == 2
+
+    clear_memory_cache()
+
+
+def test_leading_indicators_auto_exact_decimal_classification() -> None:
+    """GET /api/leading-indicators/auto mengklasifikasikan ADP, Claims (-), ISM & JOLTS exact Decimal."""
+    from dataclasses import replace as dc_replace
+    from data_fetcher import _classify_leading_records
+
+    client = TestClient(fastapi_app)
+    ts_base = datetime(2026, 12, 30, 13, 30, 0, tzinfo=TZ_UTC)
+
+    records = [
+        {
+            "title": "ADP Non-Farm Employment Change",
+            "timestamp_utc": ts_base,
+            "actual_raw": "210K",
+            "forecast_raw": "180K",
+            "actual_disp": "210K",
+            "forecast_disp": "180K",
+            "multiplier": "thousands",
+            "unit": "none",
+            "source": "biquote",
+        },
+        {
+            "title": "Initial Jobless Claims",
+            "timestamp_utc": ts_base,
+            "actual_raw": "225K",
+            "forecast_raw": "215K",
+            "actual_disp": "225K",
+            "forecast_disp": "215K",
+            "multiplier": "thousands",
+            "unit": "none",
+            "source": "biquote",
+        },
+        {
+            "title": "ISM Manufacturing PMI",
+            "timestamp_utc": ts_base,
+            "actual_raw": "49.5",
+            "forecast_raw": "49.0",
+            "actual_disp": "49.5",
+            "forecast_disp": "49.0",
+            "multiplier": "none",
+            "unit": "none",
+            "source": "biquote",
+        },
+        {
+            "title": "JOLTS Job Openings",
+            "timestamp_utc": ts_base,
+            "actual_raw": "7.90M",
+            "forecast_raw": "7.70M",
+            "actual_disp": "7.90M",
+            "forecast_disp": "7.70M",
+            "multiplier": "none",
+            "unit": "none",
+            "source": "biquote",
+        },
+        {
+            "title": "ISM Manufacturing Prices",
+            "timestamp_utc": ts_base,
+            "actual_raw": "56.0",
+            "forecast_raw": "54.0",
+            "actual_disp": "56.0",
+            "forecast_disp": "54.0",
+            "multiplier": "none",
+            "unit": "none",
+            "source": "biquote",
+        },
+        {
+            "title": "Core CPI m/m",
+            "timestamp_utc": ts_base,
+            "actual_raw": "0.2%",
+            "forecast_raw": "0.3%",
+            "actual_disp": "0.2%",
+            "forecast_disp": "0.3%",
+            "multiplier": "none",
+            "unit": "percent",
+            "source": "biquote",
+        },
+        {
+            "title": "Core PPI m/m",
+            "timestamp_utc": ts_base,
+            "actual_raw": "0.4%",
+            "forecast_raw": "0.2%",
+            "actual_disp": "0.4%",
+            "forecast_disp": "0.2%",
+            "multiplier": "none",
+            "unit": "percent",
+            "source": "biquote",
+        },
+        {
+            "title": "CB Consumer Confidence",
+            "timestamp_utc": ts_base,
+            "actual_raw": "105.0",
+            "forecast_raw": "102.0",
+            "actual_disp": "105.0",
+            "forecast_disp": "102.0",
+            "multiplier": "none",
+            "unit": "none",
+            "source": "biquote",
+        },
+    ]
+
+    classified = _classify_leading_records(records)
+    by_id = {c["indicator_id"]: c for c in classified}
+
+    # ADP: 210 - 180 = +30 >= +15 -> HAWKISH
+    assert by_id["ADP_NFP"]["bias"] == "HAWKISH"
+    # Claims (polaritas terbalik): 225 - 215 = +10 >= +5 -> DOVISH
+    assert by_id["CLAIMS_4W_TREND"]["bias"] == "DOVISH"
+    # ISM PMI: 49.5 < 50 -> tetap DOVISH meski di atas Forecast 49.0!
+    assert by_id["ISM_EMPLOYMENT"]["bias"] == "DOVISH"
+    assert by_id["ISM_PMI_TREND"]["bias"] == "DOVISH"
+    # JOLTS: 7.90 - 7.70 = +0.20 >= +0.15 -> HAWKISH
+    assert by_id["JOLTS_OPENINGS"]["bias"] == "HAWKISH"
+    # ISM Prices: 56 > 54 -> HAWKISH
+    assert by_id["ISM_PRICES_PAID"]["bias"] == "HAWKISH"
+    # Core CPI: 0.2 < 0.3 -> DOVISH (untuk Pilar PCE)
+    assert by_id["RECENT_CPI_RESULT"]["bias"] == "DOVISH"
+    # Core PPI: 0.4 > 0.2 -> HAWKISH (untuk Pilar CPI_PPI & PCE)
+    assert by_id["RECENT_PPI_RESULT"]["bias"] == "HAWKISH"
+    assert by_id["RECENT_PPI_FOR_PCE"]["bias"] == "HAWKISH"
+    # Consumer Confidence: 105 > 102 -> HAWKISH
+    assert by_id["CONSUMER_CONFIDENCE"]["bias"] == "HAWKISH"
+
+    # Uji endpoint GET /api/leading-indicators/auto mengembalikan struktur & manual_optional
+    from models import ScheduleFetchResult
+
+    fake_sched = ScheduleFetchResult(
+        provider="biquote",
+        events=(),
+        groups=(),
+        from_cache=True,
+        is_stale_cache=False,
+        fetched_at_utc=ts_base,
+    )
+    with patch("api.index.fetch_auto_leading_indicators", return_value=(classified, fake_sched)):
+        resp = client.get("/api/leading-indicators/auto")
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body["ok"] is True
+        assert len(body["indicators"]) == len(classified)
+        opt_ids = {m["indicator_id"] for m in body["manual_optional"]}
+        assert "CLEVELAND_CPI_NOWCAST" in opt_ids
+        assert "ATLANTA_GDPNOW" in opt_ids
+        assert "WTI_GASOLINE_TREND" in opt_ids
+        assert "REDBOOK_RETAIL" in opt_ids
+        assert all(m["source"] == "MANUAL_OPTIONAL" for m in body["manual_optional"])
+
+
+# ==============================================================================
 # Runner Simulasi Visual Interaktif (`python test_simulation.py`)
 # ==============================================================================
 def run_visual_simulation() -> int:
-    """Jalankan seluruh 33 suite verifikasi dan tampilkan contoh dashboard Bahasa Indonesia."""
+    """Jalankan seluruh 38 suite verifikasi dan tampilkan contoh dashboard Bahasa Indonesia."""
     console = Console()
     console.print(Rule("[bold cyan]Sistem Analisis Berita XAUUSD — Verifikasi & Simulasi[/bold cyan]"))
 
@@ -2344,12 +2781,17 @@ def run_visual_simulation() -> int:
     test_cron_news_watcher_pre_release_windows_and_dedup()
     test_cron_news_watcher_post_release_autoscore_and_serentak()
     test_conflict_post_15m_guidance_and_cron_secret_redaction()
+    test_live_watch_waiting_and_armed_states_return_thresholds()
+    test_live_watch_actual_ready_single_and_simultaneous_autoscore()
+    test_live_watch_qualitative_fomc_returns_qualitative_only()
+    test_fetch_live_enriched_schedule_rate_limit_guard_10s()
+    test_leading_indicators_auto_exact_decimal_classification()
 
     ppi_bull, ppi_bear, ppi_conflict = _evaluate_ppi_scenarios()
     nfp_conflict, nfp_soft_div, _ = _evaluate_nfp_conflict_scenarios()
     geo_pos, geo_neg = _evaluate_regime_asymmetry_scenarios()
 
-    console.print("[bold green]SELURUH 33 SUITE VERIFIKASI LOLOS TANPA ERROR.[/bold green]\n")
+    console.print("[bold green]SELURUH 38 SUITE VERIFIKASI LOLOS TANPA ERROR.[/bold green]\n")
 
     showcase = [
         ("Skenario 1A: PPI AS — Bullish XAUUSD (BUY)", ppi_bull),

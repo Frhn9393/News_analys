@@ -7,6 +7,10 @@
 const JOURNAL_STORAGE_KEY = "xauusd_calibration_journal_v1";
 const PRERELEASE_STORAGE_KEY = "xauusd_prerelease_pillars_v1";
 const AUTO_TELEGRAM_STORAGE_KEY = "xauusd_auto_telegram_v1";
+const AUTO_WATCH_STORAGE_KEY = "xauusd_auto_watch_v1";
+const FOCUS_OUTPUT_STORAGE_KEY = "xauusd_focus_output_v1";
+const SOUND_ENABLED_STORAGE_KEY = "xauusd_sound_enabled_v1";
+const LIVE_HANDLED_KEYS_STORAGE_KEY = "xauusd_live_handled_keys_v1";
 const POST_15M_CONFLICT_NOTE =
   "Setelah 15 menit, jika 4/4 checklist (DXY, US10Y, Spread, Candle M5) searah dengan Skor Akhir, pertimbangkan entry pullback FVG dengan 50% risiko normal.";
 const THIRTY_DAYS_MS = 30 * 24 * 60 * 60 * 1000;
@@ -39,6 +43,17 @@ const state = {
   lastScorePayload: null,
   lastScoreResponse: null,
   autoTelegramPref: false,
+  autoWatchEnabled: true,
+  focusOutputEnabled: false,
+  soundEnabled: true,
+  manualDirty: false,
+  userPickedBundle: false,
+  liveWatchData: null,
+  livePollTimer: null,
+  liveCountdownTimer: null,
+  liveTargetReleaseMs: null,
+  liveHandledKeys: new Set(),
+  autoLeadingData: null,
   journalRows: [],
   pendingTelegramMode: "score",
   thresholdTimer: null,
@@ -282,6 +297,13 @@ function getIndicatorSelection(pillarKey, indSpec) {
       autoBadge: null,
     };
   }
+  if (saved && saved.autoSource === "KALENDER") {
+    return {
+      stance: saved.stance || "",
+      note: saved.note || "",
+      autoBadge: "Auto-Kalender",
+    };
+  }
   if (autoHint) {
     return {
       stance: saved?.stance || autoHint.stance || "",
@@ -294,6 +316,55 @@ function getIndicatorSelection(pillarKey, indSpec) {
     note: saved?.note || "",
     autoBadge: null,
   };
+}
+
+function applyAutoLeadingIndicators(indicatorsList, { overwriteManual = false } = {}) {
+  if (!Array.isArray(indicatorsList) || !indicatorsList.length) return 0;
+  let appliedCount = 0;
+  for (const item of indicatorsList) {
+    const pKey = item.pillar;
+    const indId = item.indicator_id;
+    if (!pKey || !indId) continue;
+    if (!state.prereleaseStore[pKey]) state.prereleaseStore[pKey] = {};
+    const existing = state.prereleaseStore[pKey][indId];
+    if (existing && existing.manual && !overwriteManual) {
+      continue; // Non-destruktif: jangan timpa pilihan manual pengguna
+    }
+    const mappedStance =
+      item.bias === "HAWKISH"
+        ? "hawkish"
+        : item.bias === "DOVISH"
+        ? "dovish"
+        : "neutral";
+    state.prereleaseStore[pKey][indId] = {
+      stance: mappedStance,
+      note: item.note || "",
+      manual: false,
+      autoSource: "KALENDER",
+      releasedAtWib: item.released_at_wib || "",
+    };
+    appliedCount += 1;
+  }
+  if (appliedCount > 0) savePrereleaseStore();
+  return appliedCount;
+}
+
+async function loadAutoLeadingIndicators({ forceRefresh = false, overwriteManual = false, showToastFeedback = false } = {}) {
+  try {
+    const data = await apiFetchJson(`/api/leading-indicators/auto?force_refresh=${forceRefresh}`);
+    state.autoLeadingData = data;
+    const count = applyAutoLeadingIndicators(data.indicators || [], { overwriteManual });
+    if (state.evalMode === "pillar") renderPrereleasePanel();
+    if (showToastFeedback) {
+      if (count > 0) {
+        showToast(`Berhasil mengisi otomatis ${count} indikator pendukung dari kalender.`, "success", 2800);
+      } else {
+        showToast("Belum ada data indikator pendukung terbaru untuk diisi otomatis.", "info", 2800);
+      }
+    }
+  } catch (err) {
+    if (showToastFeedback) showToast(`Gagal memuat indikator otomatis: ${err.message}`, "error");
+  }
 }
 
 function computePrereleaseSummary(pillarKey) {
@@ -476,7 +547,12 @@ function renderPillarCards() {
 
   container.querySelectorAll(".pillar-card").forEach((card) => {
     card.addEventListener("click", () => {
+      state.userPickedBundle = true;
+      state.manualDirty = false;
       selectPillar(card.dataset.pillarKey);
+      if (state.autoWatchEnabled) {
+        syncLiveWatch({ autoSelect: false, forceRefresh: false });
+      }
     });
   });
 }
@@ -502,10 +578,15 @@ function renderPillarBundlePills() {
 
   container.querySelectorAll(".bundle-pill-btn").forEach((btn) => {
     btn.addEventListener("click", () => {
+      state.userPickedBundle = true;
+      state.manualDirty = false;
       state.activeBundleKey = btn.dataset.bundleKey;
       renderPillarBundlePills();
       renderCalculatorInputs();
-      scheduleThresholdUpdate();
+      scheduleThresholdUpdate(true);
+      if (state.autoWatchEnabled) {
+        syncLiveWatch({ autoSelect: false, forceRefresh: false });
+      }
     });
   });
 }
@@ -648,9 +729,13 @@ function renderCalculatorInputs(prefillMap = null) {
     })
     .join("");
 
-  // Perbarui Peta Ambang Pra-Rilis setiap kali angka Forecast berubah
-  container.querySelectorAll('[data-field="forecast"]').forEach((input) => {
-    input.addEventListener("input", () => scheduleThresholdUpdate(false));
+  // Perbarui Peta Ambang Pra-Rilis & tandai edit manual agar polling tidak menimpa
+  container.querySelectorAll("input").forEach((input) => {
+    input.addEventListener("input", () => {
+      state.manualDirty = true;
+      if ($("tahap2-live-badge")) $("tahap2-live-badge").hidden = true;
+      if (input.dataset.field === "forecast") scheduleThresholdUpdate(false);
+    });
   });
 }
 
@@ -695,59 +780,10 @@ function scheduleThresholdUpdate(immediate = false) {
   }
 }
 
-async function refreshThresholdMaps() {
-  const boxes = Array.from(document.querySelectorAll("[data-slot-box]"));
-  const requests = [];
-
-  for (const box of boxes) {
-    const bundleKey = box.dataset.bundleKey;
-    const forecasts = {};
-    let hasAnyForecast = false;
-    for (const row of box.querySelectorAll(".comp-input-row")) {
-      const indKey = row.dataset.indicator;
-      const val = row.querySelector('[data-field="forecast"]')?.value.trim() || "";
-      forecasts[indKey] = val === "" ? null : val;
-      if (val !== "") hasAnyForecast = true;
-    }
-    if (hasAnyForecast) {
-      requests.push({
-        bundle_key: bundleKey,
-        forecasts,
-        market_regime: $("select-regime").value,
-        macro_multiplier: $("input-multiplier").value.trim() || "1.0",
-        force_multiplier: $("chk-force-multiplier").checked,
-      });
-    }
-  }
-
+function renderThresholdMapsArray(validMaps) {
   const emptyEl = $("threshold-empty");
   const listEl = $("threshold-list");
-
-  if (!requests.length) {
-    emptyEl.hidden = false;
-    listEl.hidden = true;
-    listEl.innerHTML = "";
-    return;
-  }
-
-  const reqSeq = ++state.thresholdReqSeq;
-  const settled = await Promise.allSettled(
-    requests.map((body) =>
-      apiFetchJson("/api/thresholds", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(body),
-      })
-    )
-  );
-
-  if (reqSeq !== state.thresholdReqSeq) return; // Abaikan respons usang
-
-  const validMaps = settled
-    .filter((r) => r.status === "fulfilled")
-    .map((r) => r.value);
-
-  if (!validMaps.length) {
+  if (!Array.isArray(validMaps) || !validMaps.length) {
     emptyEl.hidden = false;
     listEl.hidden = true;
     listEl.innerHTML = "";
@@ -799,6 +835,440 @@ async function refreshThresholdMaps() {
       `;
     })
     .join("");
+}
+
+// ============================================================================
+// Mode Auto-Pantau Live, Countdown, Web Audio Chime & Fokus Output (v2.3.0)
+// ============================================================================
+function loadLivePrefs() {
+  try {
+    const rawWatch = window.localStorage.getItem(AUTO_WATCH_STORAGE_KEY);
+    state.autoWatchEnabled = rawWatch === null ? true : rawWatch === "true";
+    state.focusOutputEnabled = window.localStorage.getItem(FOCUS_OUTPUT_STORAGE_KEY) === "true";
+    const rawSound = window.localStorage.getItem(SOUND_ENABLED_STORAGE_KEY);
+    state.soundEnabled = rawSound === null ? true : rawSound === "true";
+    const rawHandled = window.localStorage.getItem(LIVE_HANDLED_KEYS_STORAGE_KEY);
+    const parsedHandled = rawHandled ? JSON.parse(rawHandled) : [];
+    state.liveHandledKeys = new Set(Array.isArray(parsedHandled) ? parsedHandled.slice(-100) : []);
+  } catch {
+    state.autoWatchEnabled = true;
+    state.focusOutputEnabled = false;
+    state.soundEnabled = true;
+    state.liveHandledKeys = new Set();
+  }
+  $("chk-auto-watch").checked = state.autoWatchEnabled;
+  $("chk-focus-output").checked = state.focusOutputEnabled;
+  applyFocusOutputMode(state.focusOutputEnabled);
+  syncSoundButtonUi();
+}
+
+function saveLiveHandledKey(key) {
+  state.liveHandledKeys.add(key);
+  try {
+    window.localStorage.setItem(
+      LIVE_HANDLED_KEYS_STORAGE_KEY,
+      JSON.stringify(Array.from(state.liveHandledKeys).slice(-100))
+    );
+  } catch {
+    // Abaikan kuota penuh
+  }
+}
+
+function applyFocusOutputMode(enabled) {
+  $("workstation-root").classList.toggle("focus-output", Boolean(enabled));
+  const t1 = $("prerelease-details");
+  const t2 = $("tahap2-details");
+  if (enabled) {
+    if (t1) t1.open = false;
+    if (t2) t2.open = false;
+  } else {
+    if (t1) t1.open = true;
+    if (t2) t2.open = true;
+  }
+}
+
+function syncSoundButtonUi() {
+  const btn = $("btn-toggle-sound");
+  if (!btn) return;
+  btn.setAttribute("aria-pressed", String(state.soundEnabled));
+  $("sound-icon").textContent = state.soundEnabled ? "🔔" : "🔇";
+  $("sound-label").textContent = state.soundEnabled ? "Suara" : "Mute";
+}
+
+function playReadyChime() {
+  if (!state.soundEnabled) return;
+  const AudioCtx = window.AudioContext || window.webkitAudioContext;
+  if (!AudioCtx) return;
+  try {
+    const ctx = new AudioCtx();
+    const notes = [659.25, 880.0]; // E5 -> A5 chime lembut
+    notes.forEach((freq, idx) => {
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = "sine";
+      osc.frequency.value = freq;
+      const startAt = ctx.currentTime + idx * 0.14;
+      gain.gain.setValueAtTime(0.001, startAt);
+      gain.gain.exponentialRampToValueAtTime(0.11, startAt + 0.02);
+      gain.gain.exponentialRampToValueAtTime(0.001, startAt + 0.28);
+      osc.connect(gain);
+      gain.connect(ctx.destination);
+      osc.start(startAt);
+      osc.stop(startAt + 0.3);
+    });
+  } catch {
+    // Abaikan blokir autoplay audio browser
+  }
+}
+
+function formatCountdownMs(diffMs) {
+  const totalSec = Math.floor(Math.abs(diffMs) / 1000);
+  const h = Math.floor(totalSec / 3600);
+  const m = Math.floor((totalSec % 3600) / 60);
+  const s = totalSec % 60;
+  const pad = (n) => String(n).padStart(2, "0");
+  const core = `${pad(h)}j ${pad(m)}m ${pad(s)}d`;
+  return diffMs >= 0 ? core : `T+${core}`;
+}
+
+function startLiveCountdownTicker() {
+  if (state.liveCountdownTimer) window.clearInterval(state.liveCountdownTimer);
+  const tick = () => {
+    const el = $("live-countdown");
+    if (!el) return;
+    if (!state.liveTargetReleaseMs) {
+      el.textContent = "--j --m --d";
+      return;
+    }
+    el.textContent = formatCountdownMs(state.liveTargetReleaseMs - Date.now());
+  };
+  tick();
+  state.liveCountdownTimer = window.setInterval(tick, 1000);
+}
+
+function updateLiveCommandBar(data) {
+  const bar = $("live-command-bar");
+  const badge = $("live-status-badge");
+  const statusText = $("live-status-text");
+  const titleEl = $("live-target-title");
+  const timeEl = $("live-target-time");
+  const concTag = $("live-concurrent-tag");
+  const syncMeta = $("live-sync-meta");
+
+  const ws = state.autoWatchEnabled ? data?.watch_state || "WAITING" : "PAUSED";
+  bar.dataset.state = ws;
+
+  const badgeMap = {
+    WAITING: ["state-waiting", "MENUNGGU RILIS"],
+    ARMED: ["state-armed", "AUTO-PANTAU AKTIF (ARMED)"],
+    POLLING_ACTUAL: ["state-polling", "MEMANTAU AKTUAL LIVE..."],
+    ACTUAL_READY: ["state-ready", "OUTPUT SIAP"],
+    QUALITATIVE_ONLY: ["state-qualitative", "EVENT KUALITATIF"],
+    PAUSED: ["state-paused", "AUTO-PANTAU NONAKTIF"],
+  };
+  const [cls, lbl] = badgeMap[ws] || badgeMap.WAITING;
+  badge.className = `live-badge ${cls}`;
+  statusText.textContent = lbl;
+
+  if (data?.target_event) {
+    titleEl.textContent = data.target_event.title;
+    timeEl.textContent = `${data.target_event.timestamp_wib} (${data.target_event.timestamp_et})`;
+    concTag.hidden = !data.target_event.is_concurrent;
+    const ms = Date.parse(data.target_event.timestamp_utc);
+    state.liveTargetReleaseMs = Number.isNaN(ms) ? null : ms;
+  } else {
+    titleEl.textContent = "Tidak ada rilis USD Tier-1 terjadwal minggu ini.";
+    timeEl.textContent = "";
+    concTag.hidden = true;
+    state.liveTargetReleaseMs = null;
+  }
+
+  const cacheTxt = data?.from_cache ? (data.is_stale_cache ? "Cache Lama" : "Cache") : "Live";
+  syncMeta.textContent = data?.last_synced_wib
+    ? `Sinkron: ${data.last_synced_wib} (${cacheTxt})`
+    : "Belum tersinkron";
+}
+
+function renderQualitativeGuidancePanel(data) {
+  const g = data?.qualitative_guidance;
+  if (!g || !data?.target_event) return;
+  $("result-empty").hidden = true;
+  $("result-content").hidden = false;
+  $("cross-bundle-panel").hidden = true;
+  $("scored-results-list").innerHTML = `
+    <div class="qualitative-card">
+      <h3>${escapeHtml(data.target_event.title)} — Event-Risk Kualitatif</h3>
+      <p><strong>Hawkish USD (Bearish XAUUSD):</strong> ${escapeHtml(g.hawkish)}</p>
+      <p><strong>Dovish USD (Bullish XAUUSD):</strong> ${escapeHtml(g.dovish)}</p>
+      <p class="conflict-guidance-note">${escapeHtml(g.protocol)}</p>
+    </div>
+  `;
+  renderInteractiveChecklist(state.metadata?.checklist || []);
+  $("btn-save-journal").disabled = true;
+  $("btn-save-journal").textContent = "Event Kualitatif (Tanpa Z-Score)";
+}
+
+function clearLivePollTimer() {
+  if (state.livePollTimer) {
+    window.clearTimeout(state.livePollTimer);
+    state.livePollTimer = null;
+  }
+}
+
+function scheduleNextLivePoll(data) {
+  clearLivePollTimer();
+  if (!state.autoWatchEnabled || !data?.target_event) return;
+
+  const deltaSec = Number(data.target_event.seconds_until_release ?? 9999);
+  const ws = data.watch_state;
+
+  // Jangan terus polling cepat bila data aktual sudah siap & ditangani
+  if (ws === "ACTUAL_READY" || ws === "QUALITATIVE_ONLY") return;
+
+  // > 30 menit sebelum rilis: idle (hanya hitung mundur lokal)
+  if (deltaSec > 1800) return;
+
+  // -20m s/d +1m (POLLING_ACTUAL): tiap 12 detik force_refresh=true (dilindungi guard server 10s)
+  if (ws === "POLLING_ACTUAL" || (deltaSec >= -1200 && deltaSec <= 60)) {
+    state.livePollTimer = window.setTimeout(() => {
+      syncLiveWatch({ autoSelect: !state.userPickedBundle, forceRefresh: true });
+    }, 12000);
+    return;
+  }
+
+  // 1m..30m (ARMED): tiap 60 detik untuk menangkap perubahan Forecast menit akhir
+  if (deltaSec > 60 && deltaSec <= 1800) {
+    state.livePollTimer = window.setTimeout(() => {
+      syncLiveWatch({ autoSelect: !state.userPickedBundle, forceRefresh: false });
+    }, 60000);
+  }
+}
+
+async function syncLiveWatch({ autoSelect = false, forceRefresh = false, manualTrigger = false } = {}) {
+  const btn = $("btn-sync-live-now");
+  if (manualTrigger && btn) {
+    btn.disabled = true;
+    btn.textContent = "Menyinkronkan...";
+  }
+
+  try {
+    const params = new URLSearchParams();
+    if (!autoSelect && state.evalMode === "pillar" && state.activeBundleKey) {
+      params.set("bundle_key", state.activeBundleKey);
+    }
+    const selRegime = $("select-regime")?.value;
+    if (selRegime) params.set("regime", selRegime);
+    params.set("multiplier", $("input-multiplier")?.value.trim() || "1.00");
+    params.set("force_refresh", String(Boolean(forceRefresh)));
+    if (state.evalMode === "pillar") {
+      params.set("pre_release_bias", computePrereleaseSummary(state.activePillarKey).code);
+    }
+
+    const data = await apiFetchJson(`/api/live-watch?${params.toString()}`);
+    state.liveWatchData = data;
+    updateThinLiquidityBanner(data.thin_liquidity_detected, data.thin_liquidity_alert);
+    updateLiveCommandBar(data);
+
+    const tgt = data.target_event;
+    if (!tgt) {
+      if (manualTrigger) showToast("Belum ada jadwal USD Tier-1 minggu ini.", "info");
+      return;
+    }
+
+    // Auto-select Pilar & Paket target saat load awal (atau tombol Sinkronkan Sekarang bila tidak sedang edit manual)
+    if (
+      tgt.category === "NUMERIC_BUNDLE" &&
+      (autoSelect || manualTrigger) &&
+      (!state.manualDirty || manualTrigger)
+    ) {
+      const bKeys = tgt.bundle_keys || [];
+      const mergedPrefill = {};
+      for (const bk of bKeys) {
+        const compMap = data.prefilled_components?.[bk] || {};
+        for (const [indKey, entry] of Object.entries(compMap)) {
+          mergedPrefill[indKey] = {
+            actual: entry.actual ?? "",
+            forecast: entry.forecast ?? "",
+            old_previous: entry.old_previous ?? "",
+            revised_previous: entry.revised_previous ?? entry.old_previous ?? "",
+          };
+        }
+      }
+
+      if (bKeys.length >= 2) {
+        $("select-bundle-1").value = bKeys[0];
+        $("select-bundle-2").value = bKeys[1];
+        setEvalMode("simultaneous", { prefillMap: mergedPrefill });
+      } else if (bKeys.length === 1) {
+        const targetPillar = tgt.pillar_key || getPillarForBundle(bKeys[0]) || state.activePillarKey;
+        state.evalMode = "pillar";
+        document.querySelectorAll(".seg-btn").forEach((sBtn) => {
+          sBtn.setAttribute("aria-pressed", sBtn.dataset.mode === "pillar" ? "true" : "false");
+        });
+        $("pillar-selector-wrap").hidden = false;
+        $("simultaneous-selector-wrap").hidden = true;
+        $("single-selector-wrap").hidden = true;
+        selectPillar(targetPillar, { bundleKey: bKeys[0], prefillMap: mergedPrefill });
+      }
+
+      state.manualDirty = false;
+      const liveBadge = $("tahap2-live-badge");
+      if (liveBadge) liveBadge.hidden = false;
+    } else if (
+      tgt.category === "NUMERIC_BUNDLE" &&
+      data.watch_state === "ACTUAL_READY" &&
+      !state.manualDirty
+    ) {
+      // Tetap isi input dengan angka live ketika ACTUAL_READY tiba
+      for (const bk of tgt.bundle_keys || []) {
+        const compMap = data.prefilled_components?.[bk] || {};
+        for (const [indKey, entry] of Object.entries(compMap)) {
+          const row = document.querySelector(`.comp-input-row[data-indicator="${indKey}"]`);
+          if (!row) continue;
+          const setIf = (field, val) => {
+            const inp = row.querySelector(`[data-field="${field}"]`);
+            if (inp && val !== null && val !== undefined) inp.value = String(val);
+          };
+          setIf("actual", entry.actual);
+          setIf("forecast", entry.forecast);
+          setIf("old_previous", entry.old_previous);
+          setIf("revised_previous", entry.revised_previous);
+        }
+      }
+      const liveBadge = $("tahap2-live-badge");
+      if (liveBadge) liveBadge.hidden = false;
+    }
+
+    // Tampilkan Peta Ambang Pra-Rilis langsung dari /api/live-watch (batalkan request lama)
+    const tMaps = Object.values(data.thresholds || {});
+    if (tMaps.length > 0 && !state.manualDirty) {
+      state.thresholdReqSeq += 1;
+      renderThresholdMapsArray(tMaps);
+    }
+
+    // Penanganan state QUALITATIVE_ONLY & ACTUAL_READY
+    if (data.watch_state === "QUALITATIVE_ONLY") {
+      renderQualitativeGuidancePanel(data);
+    } else if (data.watch_state === "ACTUAL_READY" && data.auto_signal) {
+      state.lastScorePayload = {
+        ...(tgt.bundle_keys?.length >= 2
+          ? {
+              bundles: tgt.bundle_keys.map((bk) => ({
+                bundle_key: bk,
+                readings: Object.fromEntries(
+                  Object.entries(data.prefilled_components?.[bk] || {}).map(([ik, ev]) => [
+                    ik,
+                    {
+                      actual: ev.actual,
+                      forecast: ev.forecast,
+                      old_previous: ev.old_previous,
+                      revised_previous: ev.revised_previous,
+                    },
+                  ])
+                ),
+              })),
+            }
+          : {
+              bundle_key: tgt.primary_bundle_key,
+              readings: Object.fromEntries(
+                Object.entries(data.prefilled_components?.[tgt.primary_bundle_key] || {}).map(
+                  ([ik, ev]) => [
+                    ik,
+                    {
+                      actual: ev.actual,
+                      forecast: ev.forecast,
+                      old_previous: ev.old_previous,
+                      revised_previous: ev.revised_previous,
+                    },
+                  ]
+                )
+              ),
+            }),
+        market_regime: data.recommended_regime,
+        macro_multiplier: data.effective_multiplier,
+        dry_run: $("chk-dry-run").checked,
+        pre_release_bias:
+          state.evalMode === "pillar" ? computePrereleaseSummary(state.activePillarKey).code : "UNSET",
+      };
+      state.lastScoreResponse = {
+        ...data.auto_signal,
+        dry_run: $("chk-dry-run").checked,
+      };
+      renderScoringOutput(state.lastScoreResponse);
+
+      if (!state.liveHandledKeys.has(tgt.event_id)) {
+        saveLiveHandledKey(tgt.event_id);
+        playReadyChime();
+        showToast(`Data Aktual rilis! Output sinyal ${tgt.title} dihitung otomatis.`, "success", 5000);
+        if (state.autoTelegramPref && !$("chk-dry-run").checked) {
+          requestTelegramSend("score");
+        }
+      }
+    }
+
+    if (manualTrigger) {
+      showToast(`Sinkronisasi live selesai (${data.watch_state}).`, "info", 2400);
+    }
+
+    scheduleNextLivePoll(data);
+  } catch (err) {
+    if (manualTrigger) showToast(`Gagal sinkronisasi live: ${err.message}`, "error");
+  } finally {
+    if (manualTrigger && btn) {
+      btn.disabled = false;
+      btn.textContent = "Sinkronkan Sekarang";
+    }
+  }
+}
+
+async function refreshThresholdMaps() {
+  const boxes = Array.from(document.querySelectorAll("[data-slot-box]"));
+  const requests = [];
+
+  for (const box of boxes) {
+    const bundleKey = box.dataset.bundleKey;
+    const forecasts = {};
+    let hasAnyForecast = false;
+    for (const row of box.querySelectorAll(".comp-input-row")) {
+      const indKey = row.dataset.indicator;
+      const val = row.querySelector('[data-field="forecast"]')?.value.trim() || "";
+      forecasts[indKey] = val === "" ? null : val;
+      if (val !== "") hasAnyForecast = true;
+    }
+    if (hasAnyForecast) {
+      requests.push({
+        bundle_key: bundleKey,
+        forecasts,
+        market_regime: $("select-regime").value,
+        macro_multiplier: $("input-multiplier").value.trim() || "1.0",
+        force_multiplier: $("chk-force-multiplier").checked,
+      });
+    }
+  }
+
+  if (!requests.length) {
+    renderThresholdMapsArray([]);
+    return;
+  }
+
+  const reqSeq = ++state.thresholdReqSeq;
+  const settled = await Promise.allSettled(
+    requests.map((body) =>
+      apiFetchJson("/api/thresholds", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      })
+    )
+  );
+
+  if (reqSeq !== state.thresholdReqSeq) return; // Abaikan respons usang
+
+  const validMaps = settled
+    .filter((r) => r.status === "fulfilled")
+    .map((r) => r.value);
+
+  renderThresholdMapsArray(validMaps);
 }
 
 // ============================================================================
@@ -1772,6 +2242,57 @@ async function bootstrap() {
   loadPrereleaseStore();
   loadJournalFromStorage();
   loadAutoTelegramPref();
+  loadLivePrefs();
+  startLiveCountdownTicker();
+
+  // Kontrol Mode Auto-Pantau Live, Fokus Output & Suara Chime
+  $("chk-auto-watch").addEventListener("change", (e) => {
+    state.autoWatchEnabled = Boolean(e.target.checked);
+    try {
+      window.localStorage.setItem(AUTO_WATCH_STORAGE_KEY, String(state.autoWatchEnabled));
+    } catch {
+      // Abaikan kuota penuh
+    }
+    if (state.autoWatchEnabled) {
+      syncLiveWatch({ autoSelect: !state.userPickedBundle, forceRefresh: false });
+    } else {
+      clearLivePollTimer();
+      updateLiveCommandBar(state.liveWatchData);
+    }
+  });
+
+  $("chk-focus-output").addEventListener("change", (e) => {
+    state.focusOutputEnabled = Boolean(e.target.checked);
+    try {
+      window.localStorage.setItem(FOCUS_OUTPUT_STORAGE_KEY, String(state.focusOutputEnabled));
+    } catch {
+      // Abaikan kuota penuh
+    }
+    applyFocusOutputMode(state.focusOutputEnabled);
+  });
+
+  $("btn-sync-live-now").addEventListener("click", async () => {
+    state.manualDirty = false;
+    await Promise.all([
+      syncLiveWatch({ autoSelect: !state.userPickedBundle, forceRefresh: true, manualTrigger: true }),
+      loadAutoLeadingIndicators({ forceRefresh: false, overwriteManual: false, showToastFeedback: false }),
+    ]);
+  });
+
+  $("btn-toggle-sound").addEventListener("click", () => {
+    state.soundEnabled = !state.soundEnabled;
+    try {
+      window.localStorage.setItem(SOUND_ENABLED_STORAGE_KEY, String(state.soundEnabled));
+    } catch {
+      // Abaikan kuota penuh
+    }
+    syncSoundButtonUi();
+    if (state.soundEnabled) playReadyChime();
+  });
+
+  $("btn-auto-leading").addEventListener("click", () => {
+    loadAutoLeadingIndicators({ forceRefresh: true, overwriteManual: true, showToastFeedback: true });
+  });
 
   // Event handler toggle Kirim Otomatis Telegram & sinkronisasi Dry-Run
   $("chk-auto-telegram").addEventListener("change", (e) => {
@@ -1923,6 +2444,15 @@ async function bootstrap() {
     populateSecondarySelectors();
     renderRadarCurrencyPills();
     selectPillar("LABOR", { bundleKey: "NFP_BUNDLE" });
+
+    // Jalankan Auto-Pantau Live terlebih dahulu (memanaskan cache), lalu auto-isi Tahap 1 tanpa hit HTTP ganda
+    if (state.autoWatchEnabled) {
+      await syncLiveWatch({ autoSelect: true, forceRefresh: false });
+      await loadAutoLeadingIndicators({ forceRefresh: false, overwriteManual: false });
+    } else {
+      updateLiveCommandBar(null);
+      await loadAutoLeadingIndicators({ forceRefresh: false, overwriteManual: false });
+    }
   } catch (err) {
     showToast(`Gagal menginisialisasi workstation: ${err.message}`, "error", 6000);
   }

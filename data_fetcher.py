@@ -26,6 +26,11 @@ from config import (
     IGNORED_NON_XAU_KEYWORDS,
     INDICATOR_TO_BUNDLE,
     INDICATORS,
+    LEADING_ADP_DIFF_THRESHOLD,
+    LEADING_CLAIMS_DIFF_THRESHOLD,
+    LEADING_JOLTS_DIFF_THRESHOLD,
+    LEADING_PMI_NEUTRAL_LEVEL,
+    LIVE_MIN_REFRESH_INTERVAL_SECONDS,
     MAJOR_HOLIDAY_CURRENCIES,
     NON_USD_RADAR_CURRENCIES,
     QUALITATIVE_XAU_KEYWORDS,
@@ -67,11 +72,14 @@ _WHITESPACE_RE = re.compile(r"\s+")
 
 # Cache in-memory level modul sebagai cadangan/pendamping saat filesystem serverless read-only
 _MEMORY_CACHE: dict[str, tuple[datetime, list[dict[str, Any]]]] = {}
+# Penjaga rate-limit global untuk polling live (in-memory + /tmp state)
+_LAST_LIVE_REFRESH_UTC: dict[str, datetime] = {}
 
 
 def clear_memory_cache() -> None:
-    """Bersihkan cache in-memory level modul (berguna untuk pengujian unit)."""
+    """Bersihkan cache in-memory & penjaga rate-limit live (berguna untuk pengujian unit)."""
     _MEMORY_CACHE.clear()
+    _LAST_LIVE_REFRESH_UTC.clear()
 
 
 class ProviderFallbackError(RuntimeError):
@@ -1522,6 +1530,532 @@ def fetch_enriched_schedule(
         ff_schedule,
         reference_utc=reference_utc,
     )
+
+
+def _read_live_guard_timestamp(settings: AppSettings, guard_key: str) -> Optional[datetime]:
+    """Baca timestamp refresh live terakhir dari memori atau state disk (/tmp di Vercel)."""
+    mem_dt = _LAST_LIVE_REFRESH_UTC.get(guard_key)
+    guard_path = settings.state_dir / "live_refresh_guard.json"
+    disk_data = safe_read_json(guard_path, default={})
+    disk_dt: Optional[datetime] = None
+    if isinstance(disk_data, dict):
+        raw_ts = disk_data.get(guard_key)
+        if isinstance(raw_ts, str):
+            try:
+                disk_dt = parse_iso_timestamp(raw_ts)
+            except ValueError:
+                disk_dt = None
+    if mem_dt is not None and disk_dt is not None:
+        return max(mem_dt, disk_dt)
+    return mem_dt or disk_dt
+
+
+def _write_live_guard_timestamp(
+    settings: AppSettings,
+    guard_key: str,
+    ts_utc: datetime,
+) -> None:
+    """Simpan timestamp refresh live terakhir ke memori & disk secara tahan error."""
+    _LAST_LIVE_REFRESH_UTC[guard_key] = ts_utc
+    guard_path = settings.state_dir / "live_refresh_guard.json"
+    existing = safe_read_json(guard_path, default={})
+    payload = dict(existing) if isinstance(existing, dict) else {}
+    payload[guard_key] = ts_utc.isoformat()
+    try:
+        atomic_write_json(guard_path, payload)
+    except OSError:
+        return
+
+
+def fetch_live_enriched_schedule(
+    settings: AppSettings,
+    *,
+    force_refresh: bool = False,
+    min_refresh_interval_sec: int = LIVE_MIN_REFRESH_INTERVAL_SECONDS,
+    reference_utc: Optional[datetime] = None,
+) -> ScheduleFetchResult:
+    """Polling live terkendali dengan penjaga rate-limit (default 10 detik) & fallback aman.
+
+    Walau banyak tab browser mengirim `force_refresh=True` bersamaan, upstream Biquote /
+    ForexFactory tidak akan dipanggil lebih dari 1 kali per `min_refresh_interval_sec` detik.
+    """
+    current_utc = reference_utc if reference_utc is not None else now_utc()
+    guard_key = f"live:{settings.calendar_provider.value}"
+    last_refresh = _read_live_guard_timestamp(settings, guard_key)
+
+    effective_force = force_refresh
+    throttled = False
+    if force_refresh and last_refresh is not None:
+        elapsed_s = (current_utc - last_refresh).total_seconds()
+        if elapsed_s < min_refresh_interval_sec:
+            effective_force = False
+            throttled = True
+
+    try:
+        if throttled:
+            # Saat cooldown 10 detik aktif, baca snapshot cache langsung tanpa bypass HTTP
+            if settings.calendar_provider == CalendarProviderType.BIQUOTE:
+                bq = BiquoteProvider(settings.biquote_cache_path)
+                cached_at, cached_rows = bq._read_cache()
+                if cached_rows is not None:
+                    evts, hols = bq._parse_rows(cached_rows)
+                    primary_snap = ScheduleFetchResult(
+                        provider=bq.provider_name,
+                        events=evts,
+                        groups=group_events_by_timestamp(evts),
+                        from_cache=True,
+                        is_stale_cache=False,
+                        fetched_at_utc=cached_at,
+                        bank_holidays=hols,
+                    )
+                    ff = ForexFactoryProvider(settings.ff_cache_path)
+                    ff_at, ff_rows = ff._read_cache()
+                    if ff_rows is not None:
+                        ff_evts, ff_hols = ff._parse_ff_events(ff_rows)
+                        ff_snap = ScheduleFetchResult(
+                            provider=ff.provider_name,
+                            events=ff_evts,
+                            groups=group_events_by_timestamp(ff_evts),
+                            from_cache=True,
+                            is_stale_cache=False,
+                            fetched_at_utc=ff_at,
+                            bank_holidays=ff_hols,
+                        )
+                        return enrich_schedule_with_forexfactory(
+                            primary_snap, ff_snap, reference_utc=current_utc
+                        )
+                    suggest_thin, thin_alert = detect_thin_liquidity_from_holidays(
+                        hols, reference_utc=current_utc
+                    )
+                    return replace(
+                        primary_snap,
+                        suggest_thin_liquidity=suggest_thin,
+                        thin_liquidity_alert=thin_alert,
+                    )
+            elif settings.calendar_provider == CalendarProviderType.FOREXFACTORY:
+                ff = ForexFactoryProvider(settings.ff_cache_path)
+                ff_at, ff_rows = ff._read_cache()
+                if ff_rows is not None:
+                    ff_evts, ff_hols = ff._parse_ff_events(ff_rows)
+                    suggest_thin, thin_alert = detect_thin_liquidity_from_holidays(
+                        ff_hols, reference_utc=current_utc
+                    )
+                    return ScheduleFetchResult(
+                        provider=ff.provider_name,
+                        events=ff_evts,
+                        groups=group_events_by_timestamp(ff_evts),
+                        from_cache=True,
+                        is_stale_cache=False,
+                        fetched_at_utc=ff_at,
+                        bank_holidays=ff_hols,
+                        suggest_thin_liquidity=suggest_thin,
+                        thin_liquidity_alert=thin_alert,
+                    )
+
+        schedule = fetch_enriched_schedule(
+            settings,
+            force_refresh=effective_force,
+            reference_utc=current_utc,
+        )
+        if not schedule.from_cache:
+            _write_live_guard_timestamp(settings, guard_key, current_utc)
+        elif effective_force:
+            # Tetap catat percobaan refresh paksa agar error/429 tidak dibombardir ulang tiap detik
+            _write_live_guard_timestamp(settings, guard_key, current_utc)
+        return schedule
+    except Exception as exc:
+        safe_err = sanitize_secrets(str(exc), settings.secret_values())
+        return ScheduleFetchResult(
+            provider=settings.calendar_provider.value,
+            events=(),
+            groups=(),
+            from_cache=False,
+            is_stale_cache=True,
+            fetched_at_utc=None,
+            warnings=(f"PERINGATAN: Gagal menyegarkan jadwal live ({safe_err}).",),
+        )
+
+
+def _parse_dec_safe(raw_val: Any, unit: UnitType) -> Optional[Decimal]:
+    """Parse angka kalender (int/float/str/Decimal) secara aman menjadi Decimal."""
+    if raw_val is None:
+        return None
+    if isinstance(raw_val, str) and not raw_val.strip():
+        return None
+    try:
+        parsed = parse_economic_value(raw_val, unit)
+        return parsed.value if parsed is not None else None
+    except ValueError:
+        return None
+
+
+def _extract_raw_usd_released_records(
+    settings: AppSettings,
+) -> list[dict[str, Any]]:
+    """Baca seluruh event USD yang sudah rilis (actual & forecast ada) dari cache Biquote & FF."""
+    records: list[dict[str, Any]] = []
+
+    bq = BiquoteProvider(settings.biquote_cache_path)
+    _, bq_rows = bq._read_cache()
+    if bq_rows:
+        for row in bq_rows:
+            if not isinstance(row, dict):
+                continue
+            curr = _normalize_country_currency(
+                str(row.get("countryCode", "")),
+                str(row.get("currency", "")),
+            )
+            if curr != "USD":
+                continue
+            if row.get("actual") is None or row.get("forecast") is None:
+                continue
+            raw_time = str(row.get("time", "")).strip()
+            if not raw_time:
+                continue
+            try:
+                ts_utc = parse_iso_timestamp(raw_time)
+            except ValueError:
+                continue
+            unit_s = str(row.get("unit") or "none")
+            mult_s = str(row.get("multiplier") or "none")
+            records.append(
+                {
+                    "title": str(row.get("name", "")).strip(),
+                    "timestamp_utc": ts_utc,
+                    "actual_raw": row.get("actual"),
+                    "forecast_raw": row.get("forecast"),
+                    "actual_disp": bq._format_raw_display(row.get("actual"), unit_s, mult_s),
+                    "forecast_disp": bq._format_raw_display(row.get("forecast"), unit_s, mult_s),
+                    "multiplier": mult_s.strip().lower(),
+                    "unit": unit_s.strip().lower(),
+                    "source": "biquote",
+                }
+            )
+
+    ff = ForexFactoryProvider(settings.ff_cache_path)
+    _, ff_rows = ff._read_cache()
+    if ff_rows:
+        for row in ff_rows:
+            if not isinstance(row, dict):
+                continue
+            if _normalize_country_currency(str(row.get("country", ""))) != "USD":
+                continue
+            act_s = str(row.get("actual", "") or "").strip()
+            fcst_s = str(row.get("forecast", "") or "").strip()
+            if not act_s or not fcst_s:
+                continue
+            raw_date = str(row.get("date", "")).strip()
+            if not raw_date:
+                continue
+            try:
+                ts_utc = parse_iso_timestamp(raw_date)
+            except ValueError:
+                continue
+            records.append(
+                {
+                    "title": str(row.get("title", "")).strip(),
+                    "timestamp_utc": ts_utc,
+                    "actual_raw": act_s,
+                    "forecast_raw": fcst_s,
+                    "actual_disp": act_s,
+                    "forecast_disp": fcst_s,
+                    "multiplier": "",
+                    "unit": "",
+                    "source": "forexfactory",
+                }
+            )
+
+    records.sort(key=lambda r: (r["timestamp_utc"], 0 if r["source"] == "biquote" else 1), reverse=True)
+    return records
+
+
+def _parse_leading_pair(
+    rec: dict[str, Any],
+    unit: UnitType,
+) -> tuple[Optional[Decimal], Optional[Decimal]]:
+    """Parse (actual, forecast) Decimal dengan normalisasi multiplier Biquote (K/M)."""
+    act = _parse_dec_safe(rec.get("actual_raw"), unit)
+    fcst = _parse_dec_safe(rec.get("forecast_raw"), unit)
+    if act is None or fcst is None:
+        return None, None
+    mult = str(rec.get("multiplier", "")).lower()
+    if unit == UnitType.THOUSANDS:
+        if mult == "millions":
+            act = act * Decimal("1000")
+            fcst = fcst * Decimal("1000")
+        elif mult == "billions":
+            act = act * Decimal("1000000")
+            fcst = fcst * Decimal("1000000")
+        elif mult in ("none", "") and (abs(act) >= Decimal("10000") or abs(fcst) >= Decimal("10000")):
+            act = act / Decimal("1000")
+            fcst = fcst / Decimal("1000")
+    return act, fcst
+
+
+def _classify_leading_records(
+    records: Sequence[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Klasifikasikan indikator pendukung pra-rilis menggunakan aritmatika Decimal murni."""
+    results: list[dict[str, Any]] = []
+    matched_ids: set[str] = set()
+
+    def _emit(
+        indicator_id: str,
+        pillar: str,
+        bias: str,
+        rec: dict[str, Any],
+        act_str: str,
+        fcst_str: str,
+    ) -> None:
+        if indicator_id in matched_ids:
+            return
+        matched_ids.add(indicator_id)
+        results.append(
+            {
+                "indicator_id": indicator_id,
+                "pillar": pillar,
+                "bias": bias,
+                "note": f"{act_str} vs Fcst {fcst_str}",
+                "title": rec["title"],
+                "released_at_wib": format_wib(rec["timestamp_utc"]),
+                "auto_source": "KALENDER",
+            }
+        )
+
+    def _find_latest(predicate: Callable[[str], bool]) -> Optional[dict[str, Any]]:
+        for rec in records:
+            if predicate(_normalize_title(str(rec.get("title", "")))):
+                return rec
+        return None
+
+    # --- PILLAR 1: LABOR ---
+    # 1. ADP Non-Farm Employment (>= +15K HAWKISH, <= -15K DOVISH)
+    adp_rec = _find_latest(
+        lambda t: "adp" in t and ("employment" in t or "non-farm" in t or "nonfarm" in t)
+    )
+    if adp_rec is not None:
+        act, fcst = _parse_leading_pair(adp_rec, UnitType.THOUSANDS)
+        if act is not None and fcst is not None:
+            diff = act - fcst
+            if diff >= LEADING_ADP_DIFF_THRESHOLD:
+                bias = "HAWKISH"
+            elif diff <= -LEADING_ADP_DIFF_THRESHOLD:
+                bias = "DOVISH"
+            else:
+                bias = "NEUTRAL"
+            _emit(
+                "ADP_NFP",
+                "LABOR",
+                bias,
+                adp_rec,
+                adp_rec["actual_disp"] or f"{act}K",
+                adp_rec["forecast_disp"] or f"{fcst}K",
+            )
+
+    # 2. Initial Jobless Claims (polaritas terbalik: <= -5K HAWKISH, >= +5K DOVISH)
+    claims_rec = _find_latest(
+        lambda t: ("initial jobless claims" in t or "unemployment claims" in t)
+        and "continuing" not in t
+        and "4-week" not in t
+    )
+    if claims_rec is not None:
+        act, fcst = _parse_leading_pair(claims_rec, UnitType.THOUSANDS)
+        if act is not None and fcst is not None:
+            diff = act - fcst
+            if diff <= -LEADING_CLAIMS_DIFF_THRESHOLD:
+                bias = "HAWKISH"
+            elif diff >= LEADING_CLAIMS_DIFF_THRESHOLD:
+                bias = "DOVISH"
+            else:
+                bias = "NEUTRAL"
+            _emit(
+                "CLAIMS_4W_TREND",
+                "LABOR",
+                bias,
+                claims_rec,
+                claims_rec["actual_disp"] or f"{act}K",
+                claims_rec["forecast_disp"] or f"{fcst}K",
+            )
+
+    # 3. ISM Manufacturing / Services PMI (digunakan di LABOR & GROWTH)
+    ism_rec = _find_latest(
+        lambda t: ("ism manufacturing pmi" in t or "ism services pmi" in t or "ism non-manufacturing pmi" in t)
+        and "prices" not in t
+        and "employment" not in t
+        and "new orders" not in t
+    )
+    if ism_rec is not None:
+        act, fcst = _parse_leading_pair(ism_rec, UnitType.INDEX)
+        if act is not None and fcst is not None:
+            if act > fcst and act >= LEADING_PMI_NEUTRAL_LEVEL:
+                bias = "HAWKISH"
+            elif act < fcst or act < LEADING_PMI_NEUTRAL_LEVEL:
+                bias = "DOVISH"
+            else:
+                bias = "NEUTRAL"
+            _emit(
+                "ISM_EMPLOYMENT",
+                "LABOR",
+                bias,
+                ism_rec,
+                str(ism_rec["actual_disp"] or act),
+                str(ism_rec["forecast_disp"] or fcst),
+            )
+            _emit(
+                "ISM_PMI_TREND",
+                "GROWTH",
+                bias,
+                ism_rec,
+                str(ism_rec["actual_disp"] or act),
+                str(ism_rec["forecast_disp"] or fcst),
+            )
+
+    # 4. JOLTS Job Openings (>= +0.15M HAWKISH, <= -0.15M DOVISH)
+    jolts_rec = _find_latest(lambda t: "jolts" in t and "job openings" in t)
+    if jolts_rec is not None:
+        act, fcst = _parse_leading_pair(jolts_rec, UnitType.THOUSANDS)
+        if act is not None and fcst is not None:
+            if abs(act) >= Decimal("100") or abs(fcst) >= Decimal("100"):
+                act = act / Decimal("1000")
+                fcst = fcst / Decimal("1000")
+            diff = act - fcst
+            if diff >= LEADING_JOLTS_DIFF_THRESHOLD:
+                bias = "HAWKISH"
+            elif diff <= -LEADING_JOLTS_DIFF_THRESHOLD:
+                bias = "DOVISH"
+            else:
+                bias = "NEUTRAL"
+            _emit(
+                "JOLTS_OPENINGS",
+                "LABOR",
+                bias,
+                jolts_rec,
+                str(jolts_rec["actual_disp"] or f"{act}M"),
+                str(jolts_rec["forecast_disp"] or f"{fcst}M"),
+            )
+
+    # --- PILLAR 2 (CPI_PPI) & PILLAR 3 (PCE) ---
+    ppi_rec = _find_latest(
+        lambda t: "core ppi m/m" in t or "core producer price index m/m" in t
+    ) or _find_latest(
+        lambda t: ("ppi m/m" in t or "producer price index m/m" in t) and "core" not in t
+    )
+    if ppi_rec is not None:
+        act, fcst = _parse_leading_pair(ppi_rec, UnitType.PERCENT)
+        if act is not None and fcst is not None:
+            bias = "HAWKISH" if act > fcst else ("DOVISH" if act < fcst else "NEUTRAL")
+            _emit(
+                "RECENT_PPI_RESULT",
+                "CPI_PPI",
+                bias,
+                ppi_rec,
+                str(ppi_rec["actual_disp"] or f"{act}%"),
+                str(ppi_rec["forecast_disp"] or f"{fcst}%"),
+            )
+            _emit(
+                "RECENT_PPI_FOR_PCE",
+                "PCE",
+                bias,
+                ppi_rec,
+                str(ppi_rec["actual_disp"] or f"{act}%"),
+                str(ppi_rec["forecast_disp"] or f"{fcst}%"),
+            )
+
+    ism_prices_rec = _find_latest(
+        lambda t: "ism" in t and "prices" in t
+    )
+    if ism_prices_rec is not None:
+        act, fcst = _parse_leading_pair(ism_prices_rec, UnitType.INDEX)
+        if act is not None and fcst is not None:
+            bias = "HAWKISH" if act > fcst else ("DOVISH" if act < fcst else "NEUTRAL")
+            _emit(
+                "ISM_PRICES_PAID",
+                "CPI_PPI",
+                bias,
+                ism_prices_rec,
+                str(ism_prices_rec["actual_disp"] or act),
+                str(ism_prices_rec["forecast_disp"] or fcst),
+            )
+
+    cpi_rec = _find_latest(
+        lambda t: "core cpi m/m" in t or "core consumer price index m/m" in t
+    ) or _find_latest(
+        lambda t: ("cpi m/m" in t or "consumer price index m/m" in t)
+        and "core" not in t
+        and "n.s.a." not in t
+    )
+    if cpi_rec is not None:
+        act, fcst = _parse_leading_pair(cpi_rec, UnitType.PERCENT)
+        if act is not None and fcst is not None:
+            bias = "HAWKISH" if act > fcst else ("DOVISH" if act < fcst else "NEUTRAL")
+            _emit(
+                "RECENT_CPI_RESULT",
+                "PCE",
+                bias,
+                cpi_rec,
+                str(cpi_rec["actual_disp"] or f"{act}%"),
+                str(cpi_rec["forecast_disp"] or f"{fcst}%"),
+            )
+
+    # --- PILLAR 4: GROWTH ---
+    conf_rec = _find_latest(
+        lambda t: "consumer confidence" in t
+        or "uom consumer sentiment" in t
+        or "michigan consumer sentiment" in t
+        or "prelim uom consumer sentiment" in t
+        or "revised uom consumer sentiment" in t
+    )
+    if conf_rec is not None:
+        act, fcst = _parse_leading_pair(conf_rec, UnitType.INDEX)
+        if act is not None and fcst is not None:
+            bias = "HAWKISH" if act > fcst else ("DOVISH" if act < fcst else "NEUTRAL")
+            _emit(
+                "CONSUMER_CONFIDENCE",
+                "GROWTH",
+                bias,
+                conf_rec,
+                str(conf_rec["actual_disp"] or act),
+                str(conf_rec["forecast_disp"] or fcst),
+            )
+
+    return results
+
+
+def fetch_auto_leading_indicators(
+    settings: AppSettings,
+    *,
+    force_refresh: bool = False,
+    reference_utc: Optional[datetime] = None,
+) -> tuple[list[dict[str, Any]], ScheduleFetchResult]:
+    """Ambil jadwal terenkripsi lalu klasifikasikan seluruh indikator pendukung pra-rilis."""
+    schedule = fetch_live_enriched_schedule(
+        settings,
+        force_refresh=force_refresh,
+        reference_utc=reference_utc,
+    )
+    raw_records = _extract_raw_usd_released_records(settings)
+    for evt in schedule.events:
+        if evt.actual is None or evt.forecast is None:
+            continue
+        raw_records.append(
+            {
+                "title": evt.title,
+                "timestamp_utc": evt.timestamp_utc,
+                "actual_raw": evt.actual,
+                "forecast_raw": evt.forecast,
+                "actual_disp": evt.actual_raw or str(evt.actual),
+                "forecast_disp": evt.forecast_raw or str(evt.forecast),
+                "multiplier": "",
+                "unit": "",
+                "source": evt.provider,
+            }
+        )
+    raw_records.sort(
+        key=lambda r: (r["timestamp_utc"], 0 if r["source"] == "biquote" else 1),
+        reverse=True,
+    )
+    classified = _classify_leading_records(raw_records)
+    return classified, schedule
 
 
 def extract_prefill_for_bundle(

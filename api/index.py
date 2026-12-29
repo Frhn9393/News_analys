@@ -23,6 +23,7 @@ from config import (
     BUNDLE_TO_PILLAR,
     DEFENSIVE_REGIMES,
     INDICATORS,
+    LIVE_MIN_REFRESH_INTERVAL_SECONDS,
     MACRO_PILLARS,
     NON_USD_RADAR_CURRENCIES,
     ORDERED_PILLAR_KEYS,
@@ -33,7 +34,12 @@ from config import (
     resolve_bundle,
     validate_macro_multiplier,
 )
-from data_fetcher import fetch_enriched_schedule, fetch_non_usd_radar
+from data_fetcher import (
+    fetch_auto_leading_indicators,
+    fetch_enriched_schedule,
+    fetch_live_enriched_schedule,
+    fetch_non_usd_radar,
+)
 from logger import (
     JOURNAL_COLUMNS,
     JournalLogger,
@@ -89,7 +95,10 @@ from utils import (
     to_wib,
 )
 
-APP_VERSION: str = "2.2.0"
+APP_VERSION: str = "2.3.0"
+LIVE_ACTIVE_PAST_SECONDS: int = -20 * 60
+LIVE_ACTIVE_FUTURE_SECONDS: int = 60 * 60
+LIVE_ARMED_SECONDS: int = 30 * 60
 CRON_PRE_MIN_SECONDS: int = 5 * 60
 CRON_PRE_MAX_SECONDS: int = 35 * 60
 CRON_POST_MIN_SECONDS: int = -15 * 60
@@ -1673,6 +1682,409 @@ def api_cron_news_watcher(
         "newly_sent_keys": newly_sent_keys,
         "alerts_sent": alerts_sent,
         "errors": errors_list,
+    }
+
+
+# ==============================================================================
+# Endpoint Mode Auto-Pantau Live & Auto-Isi Tahap 1/Tahap 2 (v2.3.0)
+# ==============================================================================
+_MANUAL_OPTIONAL_LEADING_IDS: tuple[tuple[str, str, str], ...] = (
+    ("CLEVELAND_CPI_NOWCAST", "CPI_PPI", "Model Nowcast eksternal Cleveland Fed (opsional)."),
+    ("WTI_GASOLINE_TREND", "CPI_PPI", "Tren harga energi bulanan di luar feed kalender (opsional)."),
+    ("CLEVELAND_PCE_NOWCAST", "PCE", "Model Nowcast eksternal Cleveland Fed (opsional)."),
+    ("ATLANTA_GDPNOW", "GROWTH", "Model estimasi GDPNow Atlanta Fed (opsional)."),
+    ("REDBOOK_RETAIL", "GROWTH", "Indeks mingguan Redbook di luar feed kalender (opsional)."),
+)
+
+
+def _select_live_target_group(
+    groups: Sequence[Any],
+    current_utc: datetime,
+    *,
+    requested_bundle_key: Optional[str] = None,
+) -> Optional[Any]:
+    """Pilih grup event target untuk Auto-Pantau Live (prioritas jendela -20m..+60m)."""
+    eligible = [
+        g
+        for g in groups
+        if any(
+            evt.category in (EventCategory.NUMERIC_BUNDLE, EventCategory.QUALITATIVE_HIGH)
+            for evt in g.events
+        )
+    ]
+    if not eligible:
+        return None
+
+    if requested_bundle_key:
+        req_key = requested_bundle_key.strip().upper()
+        matched = [
+            g
+            for g in eligible
+            if any(
+                (evt.bundle_key or "").upper() == req_key
+                or (req_key == "FOMC_FED" and evt.category == EventCategory.QUALITATIVE_HIGH)
+                for evt in g.events
+            )
+        ]
+        if matched:
+            eligible = matched
+
+    active_window = [
+        g
+        for g in eligible
+        if LIVE_ACTIVE_PAST_SECONDS
+        <= (g.timestamp_utc - current_utc).total_seconds()
+        <= LIVE_ACTIVE_FUTURE_SECONDS
+    ]
+    if active_window:
+        active_window.sort(
+            key=lambda g: (
+                abs((g.timestamp_utc - current_utc).total_seconds()),
+                0 if any(e.category == EventCategory.NUMERIC_BUNDLE for e in g.events) else 1,
+            )
+        )
+        return active_window[0]
+
+    upcoming = [g for g in eligible if (g.timestamp_utc - current_utc).total_seconds() > 0]
+    if upcoming:
+        upcoming.sort(key=lambda g: g.timestamp_utc)
+        return upcoming[0]
+
+    # Tidak ada jadwal tersisa minggu ini: tampilkan rilis Tier-1/FOMC terbaru
+    eligible.sort(key=lambda g: g.timestamp_utc, reverse=True)
+    return eligible[0]
+
+
+@app.get("/api/live-watch")
+def api_live_watch(
+    bundle_key: Optional[str] = Query(default=None),
+    regime: Optional[str] = Query(default=None),
+    multiplier: str = Query(default="1.00"),
+    force_refresh: bool = Query(default=False),
+    pre_release_bias: Optional[str] = Query(default=None),
+) -> dict[str, Any]:
+    """Pantau target rilis USD terdekat/terpilih, hitung ambang Decimal & auto-score T+0."""
+    settings = _get_settings()
+    current_utc = now_utc()
+
+    normalized_bundle_arg: Optional[str] = None
+    if bundle_key and bundle_key.strip():
+        raw_bk = bundle_key.strip().upper()
+        if raw_bk == "FOMC_FED":
+            normalized_bundle_arg = "FOMC_FED"
+        else:
+            try:
+                normalized_bundle_arg = resolve_bundle(raw_bk).key
+            except KeyError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    try:
+        validated_mult, _ = validate_macro_multiplier(multiplier, clamp=False)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    schedule = fetch_live_enriched_schedule(
+        settings,
+        force_refresh=force_refresh,
+        min_refresh_interval_sec=LIVE_MIN_REFRESH_INTERVAL_SECONDS,
+        reference_utc=current_utc,
+    )
+
+    if regime and regime.strip():
+        try:
+            active_regime = MarketRegime(regime.strip().upper())
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=400, detail=f"Regime pasar tidak dikenal: '{regime}'."
+            ) from exc
+    else:
+        active_regime = (
+            MarketRegime.THIN_LIQUIDITY
+            if schedule.thin_liquidity_detected
+            else MarketRegime.NORMAL
+        )
+
+    effective_mult = (
+        Decimal("1.00")
+        if (active_regime in DEFENSIVE_REGIMES and validated_mult > Decimal("1.00"))
+        else validated_mult
+    )
+    last_synced_wib = (
+        format_wib(schedule.fetched_at_utc)
+        if schedule.fetched_at_utc is not None
+        else format_wib(current_utc)
+    )
+
+    target_group = _select_live_target_group(
+        schedule.groups,
+        current_utc,
+        requested_bundle_key=normalized_bundle_arg,
+    )
+    if target_group is None:
+        return {
+            "ok": True,
+            "watch_state": "WAITING",
+            "recommended_regime": active_regime.value,
+            "effective_multiplier": serialize_decimal(effective_mult, places=2),
+            "thin_liquidity_detected": schedule.thin_liquidity_detected,
+            "thin_liquidity_alert": schedule.thin_liquidity_alert,
+            "server_time_utc": current_utc.isoformat(),
+            "server_time_wib": format_wib(current_utc),
+            "server_time_et": format_et(current_utc),
+            "last_synced_wib": last_synced_wib,
+            "source": schedule.provider,
+            "from_cache": schedule.from_cache,
+            "is_stale_cache": schedule.is_stale_cache,
+            "warnings": list(schedule.warnings),
+            "target_event": None,
+            "prefilled_components": {},
+            "thresholds": {},
+            "qualitative_guidance": None,
+            "auto_signal": None,
+        }
+
+    delta_seconds = int((target_group.timestamp_utc - current_utc).total_seconds())
+    numeric_by_bundle: dict[str, list[CalendarEvent]] = {}
+    qual_events: list[CalendarEvent] = []
+    for evt in target_group.events:
+        if (
+            evt.category == EventCategory.NUMERIC_BUNDLE
+            and evt.bundle_key
+            and evt.bundle_key in RELEASE_BUNDLES
+        ):
+            numeric_by_bundle.setdefault(evt.bundle_key, []).append(evt)
+        elif evt.category == EventCategory.QUALITATIVE_HIGH:
+            qual_events.append(evt)
+
+    # Jika user memilih bundle tertentu namun tetap ada rilis [SERENTAK], pertahankan urutan target utama di depan
+    ordered_bundle_keys = list(numeric_by_bundle.keys())
+    if normalized_bundle_arg and normalized_bundle_arg in ordered_bundle_keys:
+        ordered_bundle_keys.remove(normalized_bundle_arg)
+        ordered_bundle_keys.insert(0, normalized_bundle_arg)
+
+    is_qualitative_only = (not ordered_bundle_keys) or (
+        normalized_bundle_arg == "FOMC_FED" and bool(qual_events)
+    )
+
+    if is_qualitative_only:
+        q_evt = qual_events[0] if qual_events else target_group.events[0]
+        return {
+            "ok": True,
+            "watch_state": "QUALITATIVE_ONLY",
+            "recommended_regime": active_regime.value,
+            "effective_multiplier": serialize_decimal(effective_mult, places=2),
+            "thin_liquidity_detected": schedule.thin_liquidity_detected,
+            "thin_liquidity_alert": schedule.thin_liquidity_alert,
+            "server_time_utc": current_utc.isoformat(),
+            "server_time_wib": format_wib(current_utc),
+            "server_time_et": format_et(current_utc),
+            "last_synced_wib": last_synced_wib,
+            "source": schedule.provider,
+            "from_cache": schedule.from_cache,
+            "is_stale_cache": schedule.is_stale_cache,
+            "warnings": list(schedule.warnings),
+            "target_event": {
+                "event_id": q_evt.event_id,
+                "title": q_evt.title,
+                "category": EventCategory.QUALITATIVE_HIGH.value,
+                "bundle_keys": ["FOMC_FED"],
+                "primary_bundle_key": "FOMC_FED",
+                "pillar_key": None,
+                "is_concurrent": target_group.is_concurrent_high_impact,
+                "timestamp_utc": target_group.timestamp_utc.isoformat(),
+                "timestamp_wib": target_group.timestamp_wib,
+                "timestamp_et": target_group.timestamp_et,
+                "seconds_until_release": delta_seconds,
+            },
+            "prefilled_components": {},
+            "thresholds": {},
+            "qualitative_guidance": {
+                "hawkish": "Nada inflasi membandel, suku bunga ditahan lebih lama, atau menolak pemangkasan bunga cepat -> USD menguat / XAUUSD tertekan.",
+                "dovish": "Nada pelemahan tenaga kerja, inflasi melandai, atau membuka ruang pemangkasan bunga -> USD melemah / XAUUSD menguat.",
+                "protocol": "Event kualitatif tidak memakai Z-Score numerik. Tunggu 15 menit pasca-rilis/pidato hingga 4 checklist (DXY, US10Y, Spread, Candle M5) terkonfirmasi.",
+            },
+            "auto_signal": None,
+        }
+
+    # Bangun prefilled_components, thresholds & cek kesiapan anchor indicator
+    prefilled_components: dict[str, dict[str, dict[str, Any]]] = {}
+    thresholds_out: dict[str, dict[str, Any]] = {}
+    ready_bundles: list[tuple[str, dict[str, IndicatorReading]]] = []
+    anchor_ready_any = False
+
+    for b_key in ordered_bundle_keys:
+        b_spec = RELEASE_BUNDLES[b_key]
+        b_evts = numeric_by_bundle[b_key]
+        comp_map: dict[str, dict[str, Any]] = {}
+        forecasts_map: dict[str, Optional[Decimal]] = {}
+
+        for evt in b_evts:
+            if evt.indicator_key is None or evt.indicator_key not in b_spec.weights:
+                continue
+            eff_rev = evt.revised_previous if evt.revised_previous is not None else evt.previous
+            comp_map[evt.indicator_key] = {
+                "actual": serialize_decimal(evt.actual),
+                "forecast": serialize_decimal(evt.forecast),
+                "old_previous": serialize_decimal(evt.previous),
+                "revised_previous": serialize_decimal(eff_rev),
+                "actual_raw": evt.actual_raw or "-",
+                "forecast_raw": evt.forecast_raw or "-",
+                "previous_raw": evt.previous_raw or "-",
+            }
+            forecasts_map[evt.indicator_key] = evt.forecast
+
+        prefilled_components[b_key] = comp_map
+
+        if forecasts_map.get(b_spec.primary_revision_indicator) is not None:
+            try:
+                tmap = calculate_trigger_thresholds(
+                    b_spec,
+                    forecasts_map,
+                    regime=active_regime,
+                    multiplier=validated_mult,
+                )
+                thresholds_out[b_key] = _serialize_threshold_map(tmap)
+            except ScoringValidationError:
+                thresholds_out.pop(b_key, None)
+
+        anchor_entry = comp_map.get(b_spec.primary_revision_indicator)
+        if (
+            anchor_entry is not None
+            and anchor_entry["actual"] is not None
+            and anchor_entry["forecast"] is not None
+        ):
+            anchor_ready_any = True
+
+        readings = _build_bundle_readings_from_events(b_key, b_evts)
+        if readings:
+            ready_bundles.append((b_key, readings))
+
+    # Tentukan watch_state
+    if anchor_ready_any and ready_bundles:
+        watch_state = "ACTUAL_READY"
+    elif LIVE_ACTIVE_PAST_SECONDS <= delta_seconds <= 0:
+        watch_state = "POLLING_ACTUAL"
+    elif 0 < delta_seconds <= LIVE_ARMED_SECONDS:
+        watch_state = "ARMED"
+    else:
+        watch_state = "WAITING"
+
+    # Auto-Score seketika ketika ACTUAL_READY
+    auto_signal: Optional[dict[str, Any]] = None
+    if watch_state == "ACTUAL_READY":
+        pre_bias = _parse_pre_release_bias(pre_release_bias)
+        scored_results: list[ScoringResult] = []
+        for b_key, readings in ready_bundles:
+            try:
+                scored = evaluate_release(
+                    b_key,
+                    readings,
+                    market_regime=active_regime,
+                    macro_multiplier=validated_mult,
+                    run_mode=RunMode.AUTO_POLL,
+                    timestamp_utc=target_group.timestamp_utc,
+                )
+                scored_results.append(scored)
+            except ScoringValidationError:
+                continue
+
+        if scored_results:
+            cross_eval = (
+                evaluate_simultaneous_bundles(scored_results)
+                if len(scored_results) >= 2
+                else None
+            )
+            serialized_results = [
+                _serialize_scoring_result(res, dry_run=False, pre_release_bias=pre_bias)
+                for res in scored_results
+            ]
+            serialized_cross = (
+                _serialize_cross_bundle(cross_eval, dry_run=False)
+                if cross_eval is not None
+                else None
+            )
+            auto_signal = {
+                "is_simultaneous": len(scored_results) >= 2,
+                "primary_result": serialized_results[0],
+                "results": serialized_results,
+                "cross_bundle": serialized_cross,
+                "journal_rows": [item["journal_row"] for item in serialized_results],
+                "checklist": list(PRE_EXECUTION_CHECKLIST),
+            }
+
+    primary_bk = ordered_bundle_keys[0]
+    target_title = (
+        " + ".join(RELEASE_BUNDLES[k].display_name for k in ordered_bundle_keys)
+        if len(ordered_bundle_keys) >= 2
+        else RELEASE_BUNDLES[primary_bk].display_name
+    )
+
+    return {
+        "ok": True,
+        "watch_state": watch_state,
+        "recommended_regime": active_regime.value,
+        "effective_multiplier": serialize_decimal(effective_mult, places=2),
+        "thin_liquidity_detected": schedule.thin_liquidity_detected,
+        "thin_liquidity_alert": schedule.thin_liquidity_alert,
+        "server_time_utc": current_utc.isoformat(),
+        "server_time_wib": format_wib(current_utc),
+        "server_time_et": format_et(current_utc),
+        "last_synced_wib": last_synced_wib,
+        "source": schedule.provider,
+        "from_cache": schedule.from_cache,
+        "is_stale_cache": schedule.is_stale_cache,
+        "warnings": list(schedule.warnings),
+        "target_event": {
+            "event_id": f"live:{'+'.join(ordered_bundle_keys)}:{target_group.timestamp_utc.strftime('%Y-%m-%dT%H:%M:%SZ')}",
+            "title": target_title,
+            "category": EventCategory.NUMERIC_BUNDLE.value,
+            "bundle_keys": ordered_bundle_keys,
+            "primary_bundle_key": primary_bk,
+            "pillar_key": BUNDLE_TO_PILLAR.get(primary_bk),
+            "is_concurrent": len(ordered_bundle_keys) >= 2 or target_group.is_concurrent_high_impact,
+            "timestamp_utc": target_group.timestamp_utc.isoformat(),
+            "timestamp_wib": target_group.timestamp_wib,
+            "timestamp_et": target_group.timestamp_et,
+            "seconds_until_release": delta_seconds,
+        },
+        "prefilled_components": prefilled_components,
+        "thresholds": thresholds_out,
+        "qualitative_guidance": None,
+        "auto_signal": auto_signal,
+    }
+
+
+@app.get("/api/leading-indicators/auto")
+def api_leading_indicators_auto(
+    force_refresh: bool = Query(default=False),
+) -> dict[str, Any]:
+    """Klasifikasikan otomatis indikator pendukung Tahap 1 dari feed Biquote + ForexFactory."""
+    settings = _get_settings()
+    current_utc = now_utc()
+    classified, schedule = fetch_auto_leading_indicators(
+        settings,
+        force_refresh=force_refresh,
+        reference_utc=current_utc,
+    )
+
+    manual_optional = [
+        {
+            "indicator_id": ind_id,
+            "pillar": pillar,
+            "source": "MANUAL_OPTIONAL",
+            "reason": reason,
+        }
+        for ind_id, pillar, reason in _MANUAL_OPTIONAL_LEADING_IDS
+    ]
+
+    return {
+        "ok": True,
+        "server_time_wib": format_wib(current_utc),
+        "source": schedule.provider,
+        "from_cache": schedule.from_cache,
+        "indicators": classified,
+        "manual_optional": manual_optional,
+        "warnings": list(schedule.warnings),
     }
 
 
