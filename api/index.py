@@ -95,10 +95,11 @@ from utils import (
     to_wib,
 )
 
-APP_VERSION: str = "2.3.0"
+APP_VERSION: str = "2.4.0"
 LIVE_ACTIVE_PAST_SECONDS: int = -20 * 60
 LIVE_ACTIVE_FUTURE_SECONDS: int = 60 * 60
 LIVE_ARMED_SECONDS: int = 30 * 60
+LIVE_QUALITATIVE_LOOKAHEAD_SECONDS: int = 48 * 3600
 CRON_PRE_MIN_SECONDS: int = 5 * 60
 CRON_PRE_MAX_SECONDS: int = 35 * 60
 CRON_POST_MIN_SECONDS: int = -15 * 60
@@ -246,6 +247,7 @@ def _serialize_bundle_spec(b: ReleaseBundleSpec) -> dict[str, Any]:
                 "weight": str(weight),
                 "weight_pct": int(weight * Decimal("100")),
                 "is_revision_indicator": ind_key == b.primary_revision_indicator,
+                "placeholder": spec.placeholder,
             }
         )
     return {
@@ -629,24 +631,61 @@ def _parse_and_score_bundles(
 # ==============================================================================
 # Endpoint REST API
 # ==============================================================================
+def _serialize_detected_holidays(
+    holidays: Sequence[CalendarEvent],
+    reference_utc: datetime,
+) -> list[dict[str, Any]]:
+    """Serialisasi Bank Holiday pemicu THIN_LIQUIDITY beserta horizon H / H+1 / H+2."""
+    today_et = to_et(reference_utc).date()
+    today_wib = to_wib(reference_utc).date()
+    out: list[dict[str, Any]] = []
+    for h in holidays:
+        evt_date = to_et(h.timestamp_utc).date()
+        d_et = (evt_date - today_et).days
+        d_wib = (evt_date - today_wib).days
+        diff = d_wib if abs(d_wib) <= abs(d_et) else d_et
+        horizon = "H" if diff <= 0 else f"H+{diff}"
+        out.append(
+            {
+                "country": h.country,
+                "title": h.title,
+                "date_et": evt_date.isoformat(),
+                "timestamp_wib": "Sepanjang Hari (All Day)",
+                "timestamp_et": "Sepanjang Hari (All Day)",
+                "horizon_label": horizon,
+            }
+        )
+    return out
+
+
+def _health_holiday_fields(
+    settings: AppSettings,
+    check_schedule: bool,
+    ts: datetime,
+) -> tuple[bool, Optional[str], int, list[dict[str, Any]]]:
+    """Ambil ringkasan Bank Holiday & THIN_LIQUIDITY untuk /api/health."""
+    if not check_schedule:
+        return False, None, 0, []
+    try:
+        sched = fetch_enriched_schedule(settings, force_refresh=False, reference_utc=ts)
+        return (
+            sched.thin_liquidity_detected,
+            sched.thin_liquidity_alert,
+            len(sched.bank_holidays),
+            _serialize_detected_holidays(sched.detected_holidays, ts),
+        )
+    except Exception:
+        return False, None, 0, []
+
+
 @app.get("/api/health")
 def api_health(check_schedule: bool = Query(default=True)) -> dict[str, Any]:
     """Status sistem, versi aktif, waktu server (WIB & ET), dan status Bank Holiday."""
     settings = _get_settings()
     ts = now_utc()
-    thin_detected = False
-    thin_alert: Optional[str] = None
-    holiday_count = 0
-
-    if check_schedule:
-        try:
-            sched = fetch_enriched_schedule(settings, force_refresh=False)
-            thin_detected = sched.thin_liquidity_detected
-            thin_alert = sched.thin_liquidity_alert
-            holiday_count = len(sched.bank_holidays)
-        except Exception:
-            thin_detected = False
-            thin_alert = None
+    thin_detected, thin_alert, holiday_count, detected_holidays = _health_holiday_fields(
+        settings, check_schedule, ts
+    )
 
     tg_token_ok = bool(
         settings.telegram_bot_token
@@ -680,6 +719,7 @@ def api_health(check_schedule: bool = Query(default=True)) -> dict[str, Any]:
         "default_multiplier": serialize_decimal(settings.macro_multiplier, places=2),
         "thin_liquidity_detected": thin_detected,
         "thin_liquidity_alert": thin_alert,
+        "detected_holidays": detected_holidays,
         "bank_holidays_count": holiday_count,
     }
 
@@ -699,6 +739,7 @@ def api_bundles() -> dict[str, Any]:
             "polarity": spec.polarity,
             "plausible_min": str(spec.plausible_min),
             "plausible_max": str(spec.plausible_max),
+            "placeholder": spec.placeholder,
         }
         for spec in INDICATORS.values()
     ]
@@ -919,6 +960,7 @@ def api_schedule_usd(
         "hidden_ignored_count": hidden_ignored_count,
         "thin_liquidity_detected": schedule.thin_liquidity_detected,
         "thin_liquidity_alert": schedule.thin_liquidity_alert,
+        "detected_holidays": _serialize_detected_holidays(schedule.detected_holidays, now_utc()),
         "bank_holidays": holidays_out,
         "concurrent_warnings": concurrent_warnings,
         "warnings": list(schedule.warnings),
@@ -1697,20 +1739,68 @@ _MANUAL_OPTIONAL_LEADING_IDS: tuple[tuple[str, str, str], ...] = (
 )
 
 
+def _build_qualitative_guidance() -> dict[str, str]:
+    """Panduan event-risk kualitatif FOMC/Fed dalam Bahasa Indonesia."""
+    return {
+        "hawkish": "Nada inflasi membandel, suku bunga ditahan lebih lama, atau menolak pemangkasan bunga cepat -> USD menguat / XAUUSD tertekan.",
+        "dovish": "Nada pelemahan tenaga kerja, inflasi melandai, atau membuka ruang pemangkasan bunga -> USD melemah / XAUUSD menguat.",
+        "protocol": "Event kualitatif tidak memakai Z-Score numerik. Tunggu 15 menit pasca-rilis/pidato hingga 4 checklist (DXY, US10Y, Spread, Candle M5) terkonfirmasi.",
+    }
+
+
+def _select_live_qualitative_alert(
+    groups: Sequence[Any],
+    current_utc: datetime,
+) -> Optional[dict[str, Any]]:
+    """Cari event QUALITATIVE_HIGH terdekat dalam jendela -20m s/d +48 jam."""
+    candidates: list[tuple[int, float, CalendarEvent, Any]] = []
+    for grp in groups:
+        delta_s = (grp.timestamp_utc - current_utc).total_seconds()
+        if not (LIVE_ACTIVE_PAST_SECONDS <= delta_s <= LIVE_QUALITATIVE_LOOKAHEAD_SECONDS):
+            continue
+        for evt in grp.events:
+            if evt.category == EventCategory.QUALITATIVE_HIGH:
+                # Prioritaskan event dalam jendela aktif (-20m..+60m), lalu terdekat ke depan
+                priority = 0 if delta_s <= LIVE_ACTIVE_FUTURE_SECONDS else 1
+                candidates.append((priority, abs(delta_s), evt, grp))
+
+    if not candidates:
+        return None
+    candidates.sort(key=lambda item: (item[0], item[1]))
+    _, _, q_evt, q_grp = candidates[0]
+    guidance = _build_qualitative_guidance()
+    delta_sec = int((q_grp.timestamp_utc - current_utc).total_seconds())
+    return {
+        "event_id": q_evt.event_id,
+        "title": q_evt.title,
+        "timestamp_utc": q_grp.timestamp_utc.isoformat(),
+        "timestamp_wib": q_grp.timestamp_wib,
+        "timestamp_et": q_grp.timestamp_et,
+        "seconds_until_release": delta_sec,
+        "is_concurrent": q_grp.is_concurrent_high_impact,
+        "hawkish_summary": guidance["hawkish"],
+        "dovish_summary": guidance["dovish"],
+        "protocol": guidance["protocol"],
+    }
+
+
 def _select_live_target_group(
     groups: Sequence[Any],
     current_utc: datetime,
     *,
     requested_bundle_key: Optional[str] = None,
+    numeric_only: bool = False,
 ) -> Optional[Any]:
     """Pilih grup event target untuk Auto-Pantau Live (prioritas jendela -20m..+60m)."""
+    allowed_cats = (
+        (EventCategory.NUMERIC_BUNDLE,)
+        if numeric_only
+        else (EventCategory.NUMERIC_BUNDLE, EventCategory.QUALITATIVE_HIGH)
+    )
     eligible = [
         g
         for g in groups
-        if any(
-            evt.category in (EventCategory.NUMERIC_BUNDLE, EventCategory.QUALITATIVE_HIGH)
-            for evt in g.events
-        )
+        if any(evt.category in allowed_cats for evt in g.events)
     ]
     if not eligible:
         return None
@@ -1763,7 +1853,7 @@ def api_live_watch(
     force_refresh: bool = Query(default=False),
     pre_release_bias: Optional[str] = Query(default=None),
 ) -> dict[str, Any]:
-    """Pantau target rilis USD terdekat/terpilih, hitung ambang Decimal & auto-score T+0."""
+    """Pantau target rilis numerik USD & alert kualitatif FOMC secara terpisah + auto-score."""
     settings = _get_settings()
     current_utc = now_utc()
 
@@ -1814,75 +1904,58 @@ def api_live_watch(
         if schedule.fetched_at_utc is not None
         else format_wib(current_utc)
     )
+    detected_holidays = _serialize_detected_holidays(schedule.detected_holidays, current_utc)
+    qualitative_alert = _select_live_qualitative_alert(schedule.groups, current_utc)
 
-    target_group = _select_live_target_group(
-        schedule.groups,
-        current_utc,
-        requested_bundle_key=normalized_bundle_arg,
+    # Pisahkan alert kualitatif (FOMC/Fed) dari target paket numerik agar Peta Ambang tetap aktif
+    numeric_group = (
+        None
+        if normalized_bundle_arg == "FOMC_FED"
+        else _select_live_target_group(
+            schedule.groups,
+            current_utc,
+            requested_bundle_key=normalized_bundle_arg,
+            numeric_only=True,
+        )
     )
-    if target_group is None:
-        return {
-            "ok": True,
-            "watch_state": "WAITING",
-            "recommended_regime": active_regime.value,
-            "effective_multiplier": serialize_decimal(effective_mult, places=2),
-            "thin_liquidity_detected": schedule.thin_liquidity_detected,
-            "thin_liquidity_alert": schedule.thin_liquidity_alert,
-            "server_time_utc": current_utc.isoformat(),
-            "server_time_wib": format_wib(current_utc),
-            "server_time_et": format_et(current_utc),
-            "last_synced_wib": last_synced_wib,
-            "source": schedule.provider,
-            "from_cache": schedule.from_cache,
-            "is_stale_cache": schedule.is_stale_cache,
-            "warnings": list(schedule.warnings),
-            "target_event": None,
-            "prefilled_components": {},
-            "thresholds": {},
-            "qualitative_guidance": None,
-            "auto_signal": None,
-        }
-
-    delta_seconds = int((target_group.timestamp_utc - current_utc).total_seconds())
-    numeric_by_bundle: dict[str, list[CalendarEvent]] = {}
-    qual_events: list[CalendarEvent] = []
-    for evt in target_group.events:
-        if (
-            evt.category == EventCategory.NUMERIC_BUNDLE
-            and evt.bundle_key
-            and evt.bundle_key in RELEASE_BUNDLES
-        ):
-            numeric_by_bundle.setdefault(evt.bundle_key, []).append(evt)
-        elif evt.category == EventCategory.QUALITATIVE_HIGH:
-            qual_events.append(evt)
-
-    # Jika user memilih bundle tertentu namun tetap ada rilis [SERENTAK], pertahankan urutan target utama di depan
-    ordered_bundle_keys = list(numeric_by_bundle.keys())
-    if normalized_bundle_arg and normalized_bundle_arg in ordered_bundle_keys:
-        ordered_bundle_keys.remove(normalized_bundle_arg)
-        ordered_bundle_keys.insert(0, normalized_bundle_arg)
-
-    is_qualitative_only = (not ordered_bundle_keys) or (
-        normalized_bundle_arg == "FOMC_FED" and bool(qual_events)
+    qual_only_group = (
+        _select_live_target_group(
+            schedule.groups,
+            current_utc,
+            requested_bundle_key="FOMC_FED",
+            numeric_only=False,
+        )
+        if numeric_group is None
+        else None
     )
 
-    if is_qualitative_only:
-        q_evt = qual_events[0] if qual_events else target_group.events[0]
+    base_meta = {
+        "ok": True,
+        "recommended_regime": active_regime.value,
+        "effective_multiplier": serialize_decimal(effective_mult, places=2),
+        "thin_liquidity_detected": schedule.thin_liquidity_detected,
+        "thin_liquidity_alert": schedule.thin_liquidity_alert,
+        "detected_holidays": detected_holidays,
+        "server_time_utc": current_utc.isoformat(),
+        "server_time_wib": format_wib(current_utc),
+        "server_time_et": format_et(current_utc),
+        "last_synced_wib": last_synced_wib,
+        "source": schedule.provider,
+        "from_cache": schedule.from_cache,
+        "is_stale_cache": schedule.is_stale_cache,
+        "warnings": list(schedule.warnings),
+        "qualitative_alert": qualitative_alert,
+    }
+
+    if numeric_group is None and qual_only_group is not None:
+        q_evt = next(
+            (e for e in qual_only_group.events if e.category == EventCategory.QUALITATIVE_HIGH),
+            qual_only_group.events[0],
+        )
+        delta_seconds = int((qual_only_group.timestamp_utc - current_utc).total_seconds())
         return {
-            "ok": True,
+            **base_meta,
             "watch_state": "QUALITATIVE_ONLY",
-            "recommended_regime": active_regime.value,
-            "effective_multiplier": serialize_decimal(effective_mult, places=2),
-            "thin_liquidity_detected": schedule.thin_liquidity_detected,
-            "thin_liquidity_alert": schedule.thin_liquidity_alert,
-            "server_time_utc": current_utc.isoformat(),
-            "server_time_wib": format_wib(current_utc),
-            "server_time_et": format_et(current_utc),
-            "last_synced_wib": last_synced_wib,
-            "source": schedule.provider,
-            "from_cache": schedule.from_cache,
-            "is_stale_cache": schedule.is_stale_cache,
-            "warnings": list(schedule.warnings),
             "target_event": {
                 "event_id": q_evt.event_id,
                 "title": q_evt.title,
@@ -1890,23 +1963,47 @@ def api_live_watch(
                 "bundle_keys": ["FOMC_FED"],
                 "primary_bundle_key": "FOMC_FED",
                 "pillar_key": None,
-                "is_concurrent": target_group.is_concurrent_high_impact,
-                "timestamp_utc": target_group.timestamp_utc.isoformat(),
-                "timestamp_wib": target_group.timestamp_wib,
-                "timestamp_et": target_group.timestamp_et,
+                "is_concurrent": qual_only_group.is_concurrent_high_impact,
+                "timestamp_utc": qual_only_group.timestamp_utc.isoformat(),
+                "timestamp_wib": qual_only_group.timestamp_wib,
+                "timestamp_et": qual_only_group.timestamp_et,
                 "seconds_until_release": delta_seconds,
             },
+            "numeric_target": None,
             "prefilled_components": {},
             "thresholds": {},
-            "qualitative_guidance": {
-                "hawkish": "Nada inflasi membandel, suku bunga ditahan lebih lama, atau menolak pemangkasan bunga cepat -> USD menguat / XAUUSD tertekan.",
-                "dovish": "Nada pelemahan tenaga kerja, inflasi melandai, atau membuka ruang pemangkasan bunga -> USD melemah / XAUUSD menguat.",
-                "protocol": "Event kualitatif tidak memakai Z-Score numerik. Tunggu 15 menit pasca-rilis/pidato hingga 4 checklist (DXY, US10Y, Spread, Candle M5) terkonfirmasi.",
-            },
+            "qualitative_guidance": _build_qualitative_guidance(),
             "auto_signal": None,
         }
 
-    # Bangun prefilled_components, thresholds & cek kesiapan anchor indicator
+    if numeric_group is None:
+        return {
+            **base_meta,
+            "watch_state": "WAITING",
+            "target_event": None,
+            "numeric_target": None,
+            "prefilled_components": {},
+            "thresholds": {},
+            "qualitative_guidance": None,
+            "auto_signal": None,
+        }
+
+    target_group = numeric_group
+    delta_seconds = int((target_group.timestamp_utc - current_utc).total_seconds())
+    numeric_by_bundle: dict[str, list[CalendarEvent]] = {}
+    for evt in target_group.events:
+        if (
+            evt.category == EventCategory.NUMERIC_BUNDLE
+            and evt.bundle_key
+            and evt.bundle_key in RELEASE_BUNDLES
+        ):
+            numeric_by_bundle.setdefault(evt.bundle_key, []).append(evt)
+
+    ordered_bundle_keys = list(numeric_by_bundle.keys())
+    if normalized_bundle_arg and normalized_bundle_arg in ordered_bundle_keys:
+        ordered_bundle_keys.remove(normalized_bundle_arg)
+        ordered_bundle_keys.insert(0, normalized_bundle_arg)
+
     prefilled_components: dict[str, dict[str, dict[str, Any]]] = {}
     thresholds_out: dict[str, dict[str, Any]] = {}
     ready_bundles: list[tuple[str, dict[str, IndicatorReading]]] = []
@@ -1959,7 +2056,6 @@ def api_live_watch(
         if readings:
             ready_bundles.append((b_key, readings))
 
-    # Tentukan watch_state
     if anchor_ready_any and ready_bundles:
         watch_state = "ACTUAL_READY"
     elif LIVE_ACTIVE_PAST_SECONDS <= delta_seconds <= 0:
@@ -1969,7 +2065,6 @@ def api_live_watch(
     else:
         watch_state = "WAITING"
 
-    # Auto-Score seketika ketika ACTUAL_READY
     auto_signal: Optional[dict[str, Any]] = None
     if watch_state == "ACTUAL_READY":
         pre_bias = _parse_pre_release_bias(pre_release_bias)
@@ -2018,35 +2113,32 @@ def api_live_watch(
         if len(ordered_bundle_keys) >= 2
         else RELEASE_BUNDLES[primary_bk].display_name
     )
+    target_event_payload = {
+        "event_id": f"live:{'+'.join(ordered_bundle_keys)}:{target_group.timestamp_utc.strftime('%Y-%m-%dT%H:%M:%SZ')}",
+        "title": target_title,
+        "category": EventCategory.NUMERIC_BUNDLE.value,
+        "bundle_keys": ordered_bundle_keys,
+        "primary_bundle_key": primary_bk,
+        "pillar_key": BUNDLE_TO_PILLAR.get(primary_bk),
+        "is_concurrent": len(ordered_bundle_keys) >= 2 or target_group.is_concurrent_high_impact,
+        "timestamp_utc": target_group.timestamp_utc.isoformat(),
+        "timestamp_wib": target_group.timestamp_wib,
+        "timestamp_et": target_group.timestamp_et,
+        "seconds_until_release": delta_seconds,
+    }
+    numeric_target_payload = {
+        **target_event_payload,
+        "watch_state": watch_state,
+        "prefilled_components": prefilled_components,
+        "thresholds": thresholds_out,
+        "auto_signal": auto_signal,
+    }
 
     return {
-        "ok": True,
+        **base_meta,
         "watch_state": watch_state,
-        "recommended_regime": active_regime.value,
-        "effective_multiplier": serialize_decimal(effective_mult, places=2),
-        "thin_liquidity_detected": schedule.thin_liquidity_detected,
-        "thin_liquidity_alert": schedule.thin_liquidity_alert,
-        "server_time_utc": current_utc.isoformat(),
-        "server_time_wib": format_wib(current_utc),
-        "server_time_et": format_et(current_utc),
-        "last_synced_wib": last_synced_wib,
-        "source": schedule.provider,
-        "from_cache": schedule.from_cache,
-        "is_stale_cache": schedule.is_stale_cache,
-        "warnings": list(schedule.warnings),
-        "target_event": {
-            "event_id": f"live:{'+'.join(ordered_bundle_keys)}:{target_group.timestamp_utc.strftime('%Y-%m-%dT%H:%M:%SZ')}",
-            "title": target_title,
-            "category": EventCategory.NUMERIC_BUNDLE.value,
-            "bundle_keys": ordered_bundle_keys,
-            "primary_bundle_key": primary_bk,
-            "pillar_key": BUNDLE_TO_PILLAR.get(primary_bk),
-            "is_concurrent": len(ordered_bundle_keys) >= 2 or target_group.is_concurrent_high_impact,
-            "timestamp_utc": target_group.timestamp_utc.isoformat(),
-            "timestamp_wib": target_group.timestamp_wib,
-            "timestamp_et": target_group.timestamp_et,
-            "seconds_until_release": delta_seconds,
-        },
+        "target_event": target_event_payload,
+        "numeric_target": numeric_target_payload,
         "prefilled_components": prefilled_components,
         "thresholds": thresholds_out,
         "qualitative_guidance": None,

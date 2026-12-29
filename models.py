@@ -222,6 +222,7 @@ class IndicatorSpec:
     plausible_max: Decimal
     ff_title_patterns: tuple[str, ...]
     exclude_substrings: tuple[str, ...] = ()
+    placeholder: str = "mis. 0,3%"
 
 
 @dataclass(frozen=True)
@@ -385,6 +386,7 @@ class ScheduleFetchResult:
     bank_holidays: tuple[CalendarEvent, ...] = ()
     suggest_thin_liquidity: bool = False
     thin_liquidity_alert: Optional[str] = None
+    detected_holidays: tuple[CalendarEvent, ...] = ()
 
     @property
     def thin_liquidity_detected(self) -> bool:

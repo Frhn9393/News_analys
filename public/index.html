@@ -37,7 +37,7 @@
           <span id="badge-runtime" class="status-dot-pill"><span
               class="dot dot-muted"></span><span>Memuat...</span></span>
           <button type="button" id="badge-telegram" class="status-dot-pill status-btn" aria-haspopup="dialog"
-            title="Klik untuk melihat status Bot Telegram &amp; konfigurasi Env Vars">
+            title="Klik untuk Pengaturan, Status &amp; Tes Bot Telegram">
             <span class="dot dot-muted"></span><span>Telegram</span>
           </button>
           <span id="badge-pin" class="status-dot-pill" hidden><span class="dot dot-violet"></span><span>PIN
@@ -46,14 +46,14 @@
       </div>
     </header>
 
-    <!-- Slim Banner Peringatan Likuiditas Tipis (Bank Holiday H / H+1) -->
+    <!-- Slim Banner Peringatan Likuiditas Tipis (Bank Holiday 48 Jam H / H+1 / H+2) -->
     <section id="thin-liquidity-banner" class="alert-bar alert-warning" hidden aria-live="polite">
       <div class="alert-bar-copy">
-        <span class="pill pill-amber">LIBUR BANK</span>
+        <span class="pill pill-amber">LIBUR BANK 48J</span>
         <span id="thin-liquidity-text"></span>
       </div>
       <button type="button" id="btn-apply-thin-regime" class="btn btn-amber-outline btn-sm">
-        Aktifkan THIN_LIQUIDITY
+        Aktifkan Likuiditas Tipis
       </button>
     </section>
 
@@ -73,7 +73,9 @@
           Radar Non-USD
         </button>
         <button type="button" role="tab" id="tab-journal" class="tab-btn" aria-selected="false" tabindex="-1">
-          Jurnal Kalibrasi <span id="journal-count-badge" class="count-chip">0</span>
+          Jurnal Kalibrasi
+          <span id="journal-count-badge" class="count-chip">0</span>
+          <span id="journal-unexported-dot" class="amber-unexported-dot" hidden aria-hidden="true"></span>
         </button>
       </div>
     </nav>
@@ -84,41 +86,95 @@
       <!-- ================================================================ -->
       <section id="panel-workstation" role="tabpanel" aria-labelledby="tab-workstation" class="tabpanel">
         <div id="workstation-root" class="panel-inner" data-pillar="LABOR">
-          <!-- Baris Kontrol Mode & 4-Pillar Selector -->
-          <div class="workstation-top">
-            <div class="workstation-top-bar">
-              <div class="top-heading">
-                <span class="eyebrow">PILAR MAKRO &amp; EKSEKUSI</span>
-                <p id="workstation-mode-caption" class="top-caption">Pilih pilar makro untuk menyiapkan data pendukung
-                  pra-rilis dan kalkulator sinyal.</p>
+          <!-- Strip Alert Kualitatif FOMC/Fed (Terpisah dari Target Numerik) -->
+          <section id="qualitative-alert-strip" class="qual-alert-strip" hidden aria-label="Peringatan Event Kualitatif FOMC/Fed">
+            <div class="qual-alert-row">
+              <div class="qual-alert-main">
+                <span class="pill pill-violet">EVENT KUALITATIF</span>
+                <strong id="qual-alert-title" class="qual-alert-title">FOMC Minutes</strong>
+                <span id="qual-alert-meta" class="qual-alert-meta mono">--</span>
               </div>
-              <div class="segmented-switch" role="group" aria-label="Mode Evaluasi Kalkulator">
+              <button type="button" id="btn-toggle-qual-guide" class="btn btn-violet-outline btn-xs"
+                aria-expanded="false" aria-controls="qual-alert-guide">
+                Lihat Panduan Hawkish/Dovish
+              </button>
+            </div>
+            <div id="qual-alert-guide" class="qual-alert-guide" hidden>
+              <p><strong>Hawkish USD (Bearish XAU):</strong> <span id="qual-guide-hawkish"></span></p>
+              <p><strong>Dovish USD (Bullish XAU):</strong> <span id="qual-guide-dovish"></span></p>
+              <p class="qual-guide-protocol" id="qual-guide-protocol"></p>
+            </div>
+          </section>
+
+          <!-- Compact 1-Row "Auto-Pantau Live" Command Bar -->
+          <section id="live-command-bar" class="live-cmd-bar compact-live-bar" data-state="WAITING"
+            aria-label="Status Auto-Pantau Live">
+            <div class="live-cmd-left">
+              <span id="live-status-badge" class="live-badge state-waiting">
+                <span class="live-pulse-dot" aria-hidden="true"></span>
+                <span id="live-status-text">MENUNGGU</span>
+              </span>
+              <span id="live-concurrent-tag" class="pill pill-amber" hidden>[SERENTAK]</span>
+              <strong id="live-target-title" class="live-target-title">Memindai jadwal USD...</strong>
+              <span id="live-target-time" class="live-target-time mono">--</span>
+              <span id="live-sync-meta" class="live-sync-meta">Belum tersinkron</span>
+            </div>
+
+            <div class="live-cmd-right">
+              <span id="live-countdown" class="countdown-inline mono" title="Hitung mundur menuju rilis">
+                --j --m --d
+              </span>
+              <label class="cmd-toggle" for="chk-auto-watch"
+                title="Aktifkan pemantauan otomatis &amp; auto-hitung sinyal">
+                <input type="checkbox" id="chk-auto-watch" checked>
+                <span>Auto-Pantau</span>
+              </label>
+              <label class="cmd-toggle" for="chk-focus-output"
+                title="Ringkas form input agar Peta Ambang &amp; Hasil Sinyal tampil paling atas">
+                <input type="checkbox" id="chk-focus-output">
+                <span>Fokus Output</span>
+              </label>
+              <button type="button" id="btn-sync-live-now" class="btn btn-secondary btn-xs">
+                Sinkronkan
+              </button>
+              <button type="button" id="btn-toggle-sound" class="btn btn-ghost btn-xs icon-sound-btn"
+                aria-pressed="true" title="Suara Notifikasi saat data Aktual rilis">
+                <span id="sound-icon" aria-hidden="true">🔔</span>
+                <span id="sound-label" class="sr-only">Suara</span>
+              </button>
+            </div>
+          </section>
+
+          <!-- Compact Top Selector: Mode Switch + 1-Row 4-Pillar Pill Strip -->
+          <div class="workstation-top compact-top">
+            <div class="workstation-top-bar compact-top-bar">
+              <div id="pillar-selector-wrap" class="pillar-strip-inline">
+                <div id="pillar-cards" class="pillar-pill-strip" role="group" aria-label="Pilih Pilar Makro XAUUSD"></div>
+              </div>
+              <div class="segmented-switch compact-switch" role="group" aria-label="Mode Evaluasi Kalkulator">
                 <button type="button" class="seg-btn" data-mode="pillar" aria-pressed="true">Mode Pilar</button>
-                <button type="button" class="seg-btn" data-mode="simultaneous" aria-pressed="false">Serentak [2
-                  Paket]</button>
-                <button type="button" class="seg-btn" data-mode="single" aria-pressed="false">1 Indikator Bebas</button>
+                <button type="button" class="seg-btn" data-mode="simultaneous" aria-pressed="false">Serentak [2]</button>
+                <button type="button" class="seg-btn" data-mode="single" aria-pressed="false">1 Indikator</button>
               </div>
             </div>
 
-            <!-- 4-Pillar Horizontal Cards (Hanya tampil pada Mode Pilar) -->
-            <div id="pillar-selector-wrap">
-              <div id="pillar-cards" class="pillar-grid" role="group" aria-label="Pilih Pilar Makro XAUUSD"></div>
-              <div class="bundle-pills-row">
-                <span class="bundle-pills-label">Paket dalam pilar ini:</span>
-                <div id="pillar-bundle-pills" class="bundle-pills" role="group" aria-label="Pilih Paket Berita Resmi">
-                </div>
+            <!-- Paket Resmi dalam Pilar Aktif -->
+            <div id="pillar-bundles-bar" class="bundle-pills-row compact-bundles-row">
+              <span class="bundle-pills-label">Paket:</span>
+              <div id="pillar-bundle-pills" class="bundle-pills" role="group" aria-label="Pilih Paket Berita Resmi">
               </div>
+              <p id="workstation-mode-caption" class="top-caption-inline"></p>
             </div>
 
             <!-- Pemilih Khusus Mode Serentak [2 Paket] (Hanya tampil saat aktif) -->
             <div id="simultaneous-selector-wrap" class="mode-selector-strip" hidden>
               <div class="field-group">
                 <label for="select-bundle-1">Paket Serentak ke-1</label>
-                <select id="select-bundle-1" class="input-control"></select>
+                <select id="select-bundle-1" class="input-control input-sm"></select>
               </div>
               <div class="field-group">
                 <label for="select-bundle-2">Paket Serentak ke-2</label>
-                <select id="select-bundle-2" class="input-control"></select>
+                <select id="select-bundle-2" class="input-control input-sm"></select>
               </div>
             </div>
 
@@ -126,99 +182,62 @@
             <div id="single-selector-wrap" class="mode-selector-strip single-mode" hidden>
               <div class="field-group">
                 <label for="select-single-indicator">Pilih 1 Indikator Ekonomi AS (Bobot 100%)</label>
-                <select id="select-single-indicator" class="input-control"></select>
+                <select id="select-single-indicator" class="input-control input-sm"></select>
               </div>
             </div>
           </div>
 
-          <!-- Compact Top "Auto-Pantau Live" Command Bar -->
-          <section id="live-command-bar" class="live-cmd-bar" data-state="WAITING" aria-label="Status Auto-Pantau Live">
-            <div class="live-cmd-left">
-              <div class="live-status-row">
-                <span id="live-status-badge" class="live-badge state-waiting">
-                  <span class="live-pulse-dot" aria-hidden="true"></span>
-                  <span id="live-status-text">MENUNGGU RILIS</span>
-                </span>
-                <span id="live-concurrent-tag" class="pill pill-amber" hidden>[SERENTAK]</span>
-                <span id="live-sync-meta" class="live-sync-meta">Belum tersinkron</span>
+          <!-- Always-Visible Compact Regime Chips + Multiplier + Dry-Run Bar (Tetap Tampil di Fokus Output) -->
+          <section class="card regime-chip-bar" aria-label="Kontrol Regime Pasar &amp; Pengali Makro">
+            <div class="regime-bar-main">
+              <div class="regime-chips-cluster">
+                <span class="regime-bar-label">Regime:</span>
+                <div id="regime-chips" class="regime-chips" role="group" aria-label="Pilih Regime Pasar"></div>
+                <span id="regime-cutoff-readout" class="regime-cutoff-pill mono">SELL &gt;= +0.50 | BUY &lt;= -0.50</span>
               </div>
-              <div class="live-target-row">
-                <strong id="live-target-title" class="live-target-title">Memindai jadwal rilis USD terdekat...</strong>
-                <span id="live-target-time" class="live-target-time mono">--</span>
+
+              <div class="regime-right-controls">
+                <label class="mult-inline" for="input-multiplier">
+                  <span>Pengali</span>
+                  <input type="text" id="input-multiplier" class="input-control input-sm mono mult-input" value="1.0"
+                    inputmode="decimal" autocomplete="off">
+                  <span class="mult-unit">x</span>
+                </label>
+
+                <label class="pill-toggle compact-toggle" for="chk-dry-run">
+                  <input type="checkbox" id="chk-dry-run">
+                  <span class="pill-toggle-label">Dry-Run</span>
+                </label>
               </div>
             </div>
 
-            <div class="live-cmd-center">
-              <span class="countdown-label">HITUNG MUNDUR</span>
-              <span id="live-countdown" class="countdown-value mono">--j --m --d</span>
-            </div>
-
-            <div class="live-cmd-controls">
-              <label class="cmd-toggle" for="chk-auto-watch"
-                title="Aktifkan pemantauan otomatis &amp; auto-hitung sinyal">
-                <input type="checkbox" id="chk-auto-watch" checked>
-                <span>Auto-Pantau Live</span>
+            <div class="regime-meta-row compact-meta-row">
+              <p id="regime-note-preview" class="field-hint"></p>
+              <label class="checkbox-inline" id="wrap-force-multiplier" hidden>
+                <input type="checkbox" id="chk-force-multiplier">
+                <span>Paksa Pengali &gt; 1.00x (Abaikan Guardrail Defensif)</span>
               </label>
-              <label class="cmd-toggle" for="chk-focus-output"
-                title="Ringkas form input agar Peta Ambang &amp; Hasil Sinyal tampil paling atas">
-                <input type="checkbox" id="chk-focus-output">
-                <span>Fokus Output (Ringkas)</span>
-              </label>
-              <button type="button" id="btn-sync-live-now" class="btn btn-secondary btn-sm">
-                Sinkronkan Sekarang
-              </button>
-              <button type="button" id="btn-toggle-sound" class="btn btn-ghost btn-sm icon-sound-btn"
-                aria-pressed="true" title="Suara Notifikasi saat data Aktual rilis">
-                <span id="sound-icon" aria-hidden="true">🔔</span>
-                <span id="sound-label">Suara</span>
-              </button>
             </div>
+            <p id="multiplier-guardrail-msg" class="field-warning" hidden></p>
           </section>
 
           <!-- 2-Column Split Workspace (1.15fr Kiri | 0.85fr Sticky Kanan) -->
           <div class="split-workspace">
             <!-- KOLOM KIRI: Persiapan & Input -->
             <div class="left-column">
-              <!-- Strip Kontrol Regime, Pengali & Dry-Run -->
-              <div class="card regime-strip-card">
-                <div class="regime-strip-grid">
-                  <div class="field-group">
-                    <label for="select-regime">Regime Pasar Aktif</label>
-                    <select id="select-regime" class="input-control"></select>
-                  </div>
-
-                  <div class="field-group">
-                    <label for="input-multiplier">Pengali Makro (0.5–2.0)</label>
-                    <input type="text" id="input-multiplier" class="input-control mono" value="1.0" inputmode="decimal"
-                      autocomplete="off">
-                  </div>
-
-                  <div class="dry-run-slot">
-                    <label class="pill-toggle" for="chk-dry-run">
-                      <input type="checkbox" id="chk-dry-run">
-                      <span class="pill-toggle-label">Mode Latihan (Dry-Run)</span>
-                    </label>
-                  </div>
-                </div>
-
-                <div class="regime-meta-row">
-                  <p id="regime-note-preview" class="field-hint"></p>
-                  <label class="checkbox-inline" id="wrap-force-multiplier" hidden>
-                    <input type="checkbox" id="chk-force-multiplier">
-                    <span>Paksa Pengali &gt; 1.00x (Abaikan Guardrail Defensif)</span>
-                  </label>
-                </div>
-                <p id="multiplier-guardrail-msg" class="field-warning" hidden></p>
-              </div>
-
-              <!-- TAHAP 1: Data Pendukung Pra-Rilis (Collapsible Native <details>) -->
-              <details id="prerelease-details" class="card disclosure-card" open>
-                <summary class="disclosure-summary">
+              <!-- TAHAP 1: Data Pendukung Pra-Rilis (Default TERTUTUP / Collapsed) -->
+              <details id="prerelease-details" class="card disclosure-card">
+                <summary class="disclosure-summary compact-summary">
                   <span class="summary-main">
                     <span class="step-badge">1</span>
-                    <span class="summary-title" id="prerelease-summary-title">Tahap 1: Data Pendukung Pra-Rilis</span>
+                    <span class="summary-title" id="prerelease-summary-title">Tahap 1 Pra-Rilis</span>
+                    <span class="summary-dot">&bull;</span>
+                    <span id="prerelease-summary-inline" class="summary-inline-bias">Bias: BELUM DIISI</span>
                   </span>
-                  <span id="prerelease-summary-pill" class="pill pill-slate">BELUM DIISI</span>
+                  <span class="summary-right-cluster">
+                    <span id="prerelease-summary-pill" class="pill pill-slate">BELUM DIISI</span>
+                    <span id="prerelease-open-hint" class="open-hint-chip">[Buka/Isi]</span>
+                  </span>
                 </summary>
                 <div class="disclosure-body">
                   <div id="prerelease-bias-bar" class="bias-summary-bar">
@@ -241,22 +260,22 @@
                 </div>
               </details>
 
-              <!-- TAHAP 2: Input Data Rilis (T+0) — Collapsible untuk Fokus Output -->
+              <!-- TAHAP 2: Input Data Rilis (T+0) -->
               <details id="tahap2-details" class="card disclosure-card" open>
-                <summary class="disclosure-summary">
+                <summary class="disclosure-summary compact-summary">
                   <span class="summary-main">
                     <span class="step-badge">2</span>
                     <span class="summary-title">Tahap 2: Input Data Rilis (T+0)</span>
                     <span id="tahap2-live-badge" class="pill pill-cyan" hidden>Auto-Live</span>
                   </span>
-                  <span id="tahap2-summary-hint" class="pill pill-slate">Input Manual / Auto-Isi</span>
+                  <span id="tahap2-summary-hint" class="pill pill-slate">Manual / Auto-Isi</span>
                 </summary>
                 <div class="disclosure-body">
-                  <div class="tahap2-toolbar">
+                  <div class="tahap2-toolbar compact-toolbar">
                     <p class="card-desc">Format bebas US/ID: <code>0.3%</code>, <code>0,3%</code>, <code>-0,2%</code>,
-                      <code>250K</code>, <code>1.2M</code>, <code>0.0%</code>.
+                      <code>190K</code>, <code>1.2M</code>, <code>0.0%</code>.
                     </p>
-                    <button type="button" id="btn-prefill-schedule" class="btn btn-secondary btn-sm">
+                    <button type="button" id="btn-prefill-schedule" class="btn btn-secondary btn-xs">
                       Isi Otomatis dari Jadwal
                     </button>
                   </div>
@@ -264,57 +283,45 @@
                   <form id="score-form" novalidate>
                     <div id="bundle-inputs-container" class="bundle-inputs-stack"></div>
 
-                    <div class="auto-tg-row">
-                      <label class="checkbox-inline auto-tg-toggle" for="chk-auto-telegram">
-                        <input type="checkbox" id="chk-auto-telegram">
-                        <span>Kirim Otomatis ke Telegram saat Hitung</span>
-                      </label>
-                      <span id="auto-tg-hint" class="field-hint">Otomatis dinonaktifkan saat Mode Latihan (Dry-Run)
-                        aktif.</span>
-                    </div>
-
-                    <div class="form-actions">
+                    <div class="form-actions compact-actions">
                       <button type="submit" id="btn-calculate" class="btn btn-gold">
                         Hitung Sinyal XAUUSD
                       </button>
                       <button type="button" id="btn-reset-form" class="btn btn-ghost">
                         Reset Input
                       </button>
-                      <button type="button" id="btn-test-telegram" class="btn btn-ghost">
-                        Tes Telegram
-                      </button>
                     </div>
                   </form>
 
                   <p class="api-latency-note">
                     Auto-isi menarik data resmi dari Biquote/ForexFactory (jeda alami API gratis &plusmn;15–60 detik).
-                    Anda tetap bisa mengetik angka manual kapan saja jika ingin lebih cepat.
+                    Pengaturan &amp; Tes Telegram dipindahkan ke tombol <strong>Telegram</strong> di pojok kanan atas agar tidak salah tekan saat rilis cepat.
                   </p>
                 </div>
               </details>
             </div>
 
             <!-- KOLOM KANAN: Sticky Decision Panel -->
-            <aside class="right-column" aria-label="Panel Keputusan & Peta Ambang XAUUSD">
+            <aside class="right-column" aria-label="Panel Keputusan &amp; Peta Ambang XAUUSD">
               <!-- Kartu 1: Peta Ambang Pra-Rilis (Live 3-Zone Trigger Bar) -->
-              <div class="card threshold-card">
+              <div class="card threshold-card compact-card">
                 <div class="card-header compact-header">
                   <div>
                     <h2 class="card-title">Peta Ambang Pra-Rilis</h2>
-                    <p class="card-desc">Target angka Aktual exact-Decimal untuk memicu BUY, SKIP, atau SELL.</p>
+                    <p class="card-desc">Target angka Aktual exact-Decimal untuk BUY, SKIP, atau SELL.</p>
                   </div>
                   <span id="threshold-regime-chip" class="pill pill-muted mono">NORMAL</span>
                 </div>
 
                 <div id="threshold-empty" class="empty-inline">
-                  Masukkan angka <strong>Forecast</strong> (atau klik <strong>Isi Otomatis dari Jadwal</strong>) untuk
+                  Memuat <strong>Forecast</strong> terdekat (atau klik <strong>Isi Otomatis dari Jadwal</strong>) untuk
                   menampilkan Peta Ambang BUY / ZONA NETRAL / SELL secara live.
                 </div>
                 <div id="threshold-list" class="threshold-list" hidden></div>
               </div>
 
               <!-- Kartu 2: Hasil Sinyal & Keputusan XAUUSD -->
-              <div class="card result-card">
+              <div class="card result-card compact-card">
                 <div class="card-header compact-header">
                   <div>
                     <h2 class="card-title">Hasil Sinyal &amp; Keputusan XAUUSD</h2>
@@ -323,7 +330,7 @@
                   </div>
                 </div>
 
-                <div id="result-empty" class="empty-state">
+                <div id="result-empty" class="empty-state compact-empty">
                   <p class="empty-title">Menunggu Angka Rilis (T+0)</p>
                   <p class="empty-desc">Isi angka Aktual setelah berita rilis lalu tekan <strong>Hitung Sinyal
                       XAUUSD</strong>.</p>
@@ -336,7 +343,7 @@
                   <!-- Daftar Kartu Hasil Per Paket -->
                   <div id="scored-results-list" class="scored-results-list"></div>
 
-                  <!-- Checklist Pra-Eksekusi Interaktif (4 Poin) -->
+                  <!-- Checklist Pra-Eksekusi Interaktif (4 Poin + Link TradingView) -->
                   <div class="checklist-box">
                     <div class="checklist-header">
                       <h3>Checklist Pra-Eksekusi (4 Poin)</h3>
@@ -569,9 +576,18 @@
   </dialog>
 
   <dialog id="dialog-telegram-status" class="modal-dialog" aria-labelledby="tg-status-title" closedby="any">
-    <h1 id="tg-status-title" class="dialog-title">Status Bot Telegram &amp; Otomasi</h1>
+    <h1 id="tg-status-title" class="dialog-title">Pengaturan &amp; Tes Bot Telegram</h1>
     <p id="tg-status-summary" class="dialog-desc">Memeriksa konfigurasi server...</p>
     <ul id="tg-env-status-list" class="env-status-list" aria-label="Status Environment Variables"></ul>
+
+    <div class="auto-tg-row modal-tg-toggle-box">
+      <label class="checkbox-inline auto-tg-toggle" for="chk-auto-telegram">
+        <input type="checkbox" id="chk-auto-telegram">
+        <span>Kirim Otomatis ke Telegram saat Hitung</span>
+      </label>
+      <span id="auto-tg-hint" class="field-hint">Otomatis dinonaktifkan saat Mode Latihan (Dry-Run) aktif.</span>
+    </div>
+
     <p class="field-hint">Nilai token/rahasia tidak pernah dikirim atau ditampilkan di browser.</p>
     <form method="dialog" class="dialog-actions">
       <button type="button" id="btn-modal-test-tg" class="btn btn-gold">Tes Telegram</button>

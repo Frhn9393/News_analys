@@ -2741,10 +2741,182 @@ def test_leading_indicators_auto_exact_decimal_classification() -> None:
 
 
 # ==============================================================================
+# 17. Pengujian v2.4.0: Decoupled FOMC Alert, Libur Bank 48 Jam & Placeholder
+# ==============================================================================
+def test_live_watch_decouples_qualitative_alert_and_numeric_target() -> None:
+    """GET /api/live-watch memisahkan qualitative_alert (FOMC) & numeric_target (Claims)."""
+    from data_fetcher import group_events_by_timestamp
+    from models import CalendarEvent, ScheduleFetchResult
+
+    client = TestClient(fastapi_app)
+    h_resp = client.get("/api/health", params={"check_schedule": "false"})
+    assert h_resp.status_code == 200
+    assert h_resp.json()["version"] == "2.4.0"
+
+    now_dt = datetime(2026, 12, 29, 17, 47, 0, tzinfo=TZ_UTC)
+    fomc_ts = now_dt + timedelta(hours=1, minutes=13)  # Lebih dekat secara kronologis
+    claims_ts = datetime(2026, 12, 31, 13, 30, 0, tzinfo=TZ_UTC)  # Paket numerik berikutnya
+
+    fomc_evt = CalendarEvent(
+        event_id="v24-fomc",
+        title="FOMC Minutes",
+        country="USD",
+        impact="High",
+        timestamp_utc=fomc_ts,
+        timestamp_et=format_et(fomc_ts),
+        timestamp_wib=format_wib(fomc_ts),
+        forecast_raw="",
+        previous_raw="",
+        actual_raw="",
+        forecast=None,
+        previous=None,
+        actual=None,
+        indicator_key=None,
+        bundle_key="FOMC_FED",
+        provider="forexfactory",
+        category=EventCategory.QUALITATIVE_HIGH,
+        xau_impact_label="TINGGI (KUALITATIF)",
+    )
+    claims_evt = CalendarEvent(
+        event_id="v24-claims",
+        title="Initial Jobless Claims",
+        country="USD",
+        impact="High",
+        timestamp_utc=claims_ts,
+        timestamp_et=format_et(claims_ts),
+        timestamp_wib=format_wib(claims_ts),
+        forecast_raw="188K",
+        previous_raw="181K",
+        actual_raw="",
+        forecast=Decimal("188"),
+        previous=Decimal("181"),
+        actual=None,
+        indicator_key="INITIAL_JOBLESS_CLAIMS",
+        bundle_key="INITIAL_JOBLESS_CLAIMS_RELEASE",
+        provider="biquote",
+        category=EventCategory.NUMERIC_BUNDLE,
+        xau_impact_label="TINGGI",
+    )
+    sched = ScheduleFetchResult(
+        provider="biquote+forexfactory",
+        events=(fomc_evt, claims_evt),
+        groups=group_events_by_timestamp((fomc_evt, claims_evt)),
+        from_cache=True,
+        is_stale_cache=False,
+        fetched_at_utc=now_dt,
+    )
+
+    with patch("api.index.now_utc", return_value=now_dt), patch(
+        "api.index.fetch_live_enriched_schedule", return_value=sched
+    ):
+        resp = client.get("/api/live-watch")
+        assert resp.status_code == 200
+        d = resp.json()
+        assert d["watch_state"] == "WAITING"
+        # Qualitative alert tetap muncul meski numeric target aktif
+        assert d["qualitative_alert"] is not None
+        assert d["qualitative_alert"]["title"] == "FOMC Minutes"
+        assert "15 menit" in d["qualitative_alert"]["protocol"]
+        # Numeric target tidak ter-hijack oleh FOMC Minutes & thresholds terisi
+        assert d["numeric_target"] is not None
+        assert d["numeric_target"]["primary_bundle_key"] == "INITIAL_JOBLESS_CLAIMS_RELEASE"
+        assert d["numeric_target"]["pillar_key"] == "LABOR"
+        tmap = d["numeric_target"]["thresholds"]["INITIAL_JOBLESS_CLAIMS_RELEASE"]
+        assert Decimal(tmap["buy_trigger_actual"]) == Decimal("194")
+        assert Decimal(tmap["sell_trigger_actual"]) == Decimal("182")
+        # Field top-level kompatibel ke belakang
+        assert d["target_event"]["primary_bundle_key"] == "INITIAL_JOBLESS_CLAIMS_RELEASE"
+        assert "INITIAL_JOBLESS_CLAIMS_RELEASE" in d["thresholds"]
+
+
+def test_thin_liquidity_48h_lookahead_new_year_holiday() -> None:
+    """Lookahead 48 jam: Libur Bank USD/Global (New Year) di H+2 memicu THIN_LIQUIDITY."""
+    from data_fetcher import find_thin_liquidity_holidays
+
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        ff = ForexFactoryProvider(Path(tmp_dir) / "ff48.json")
+        # 2026-12-30 00:47 WIB (2026-12-29 12:47 EST) -> 2027-01-01 adalah H+2 WIB
+        ref_utc = datetime(2026, 12, 29, 17, 47, 0, tzinfo=TZ_UTC)
+
+        _, ny_hols = ff._parse_ff_events(
+            [
+                {
+                    "title": "New Year's Day",
+                    "country": "USD",
+                    "date": "2027-01-01T00:00:00-05:00",
+                    "impact": "Holiday",
+                }
+            ]
+        )
+        suggest_ny, alert_ny, detected_ny = find_thin_liquidity_holidays(
+            ny_hols, reference_utc=ref_utc
+        )
+        assert suggest_ny is True
+        assert alert_ny is not None and "48 JAM" in alert_ny
+        assert len(detected_ny) == 1
+        assert detected_ny[0].timestamp_wib == "Sepanjang Hari (All Day)"
+
+        # EUR New Year's Day (Global keyword) di H+2 juga memicu proteksi akhir tahun
+        _, eur_ny = ff._parse_ff_events(
+            [
+                {
+                    "title": "New Year's Day",
+                    "country": "EUR",
+                    "date": "2027-01-01T00:00:00-05:00",
+                    "impact": "Holiday",
+                }
+            ]
+        )
+        suggest_eur_ny, _, _ = find_thin_liquidity_holidays(eur_ny, reference_utc=ref_utc)
+        assert suggest_eur_ny is True
+
+        # Non-global single JPY Bank Holiday di H+1 tetap False
+        ref_dec31 = datetime(2026, 12, 31, 12, 0, 0, tzinfo=TZ_UTC)
+        _, jpy_single = ff._parse_ff_events(
+            [
+                {
+                    "title": "Bank Holiday",
+                    "country": "JPY",
+                    "date": "2027-01-01T00:00:00-05:00",
+                    "impact": "Holiday",
+                }
+            ]
+        )
+        suggest_jpy, _, _ = find_thin_liquidity_holidays(jpy_single, reference_utc=ref_dec31)
+        assert suggest_jpy is False
+
+
+def test_bundles_include_realistic_per_indicator_placeholders() -> None:
+    """GET /api/bundles & /api/pillars menyertakan placeholder realistis per indikator."""
+    client = TestClient(fastapi_app)
+    b_resp = client.get("/api/bundles")
+    assert b_resp.status_code == 200
+    b_data = b_resp.json()
+    ind_map = {item["key"]: item["placeholder"] for item in b_data["indicators"]}
+
+    assert ind_map["UNEMPLOYMENT_RATE"] == "mis. 4,1%"
+    assert ind_map["INITIAL_JOBLESS_CLAIMS"] == "mis. 190K"
+    assert ind_map["NFP"] == "mis. 180K"
+    assert ind_map["GDP_QOQ"] == "mis. 2,5%"
+    assert ind_map["ISM_MFG_PMI"] == "mis. 52,0"
+    assert ind_map["ISM_SERVICES_PMI"] == "mis. 52,0"
+    assert ind_map["CORE_CPI_MOM"] == "mis. 0,3%"
+    assert ind_map["CORE_CPI_YOY"] == "mis. 2,8%"
+    assert ind_map["CORE_PCE_YOY"] == "mis. 2,8%"
+
+    # Pastikan placeholder juga ikut pada komponen di /api/pillars
+    p_resp = client.get("/api/pillars")
+    assert p_resp.status_code == 200
+    labor = next(p for p in p_resp.json()["pillars"] if p["key"] == "LABOR")
+    claims_bundle = next(b for b in labor["bundles"] if b["key"] == "INITIAL_JOBLESS_CLAIMS_RELEASE")
+    assert claims_bundle["components"][0]["placeholder"] == "mis. 190K"
+
+
+# ==============================================================================
 # Runner Simulasi Visual Interaktif (`python test_simulation.py`)
 # ==============================================================================
 def run_visual_simulation() -> int:
-    """Jalankan seluruh 38 suite verifikasi dan tampilkan contoh dashboard Bahasa Indonesia."""
+    """Jalankan seluruh 41 suite verifikasi dan tampilkan contoh dashboard Bahasa Indonesia."""
     console = Console()
     console.print(Rule("[bold cyan]Sistem Analisis Berita XAUUSD — Verifikasi & Simulasi[/bold cyan]"))
 
@@ -2786,12 +2958,15 @@ def run_visual_simulation() -> int:
     test_live_watch_qualitative_fomc_returns_qualitative_only()
     test_fetch_live_enriched_schedule_rate_limit_guard_10s()
     test_leading_indicators_auto_exact_decimal_classification()
+    test_live_watch_decouples_qualitative_alert_and_numeric_target()
+    test_thin_liquidity_48h_lookahead_new_year_holiday()
+    test_bundles_include_realistic_per_indicator_placeholders()
 
     ppi_bull, ppi_bear, ppi_conflict = _evaluate_ppi_scenarios()
     nfp_conflict, nfp_soft_div, _ = _evaluate_nfp_conflict_scenarios()
     geo_pos, geo_neg = _evaluate_regime_asymmetry_scenarios()
 
-    console.print("[bold green]SELURUH 38 SUITE VERIFIKASI LOLOS TANPA ERROR.[/bold green]\n")
+    console.print("[bold green]SELURUH 41 SUITE VERIFIKASI LOLOS TANPA ERROR.[/bold green]\n")
 
     showcase = [
         ("Skenario 1A: PPI AS — Bullish XAUUSD (BUY)", ppi_bull),

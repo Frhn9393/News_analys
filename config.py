@@ -103,6 +103,7 @@ SECONDARY_REGIONAL_PMI_KEYWORDS: tuple[str, ...] = (
 
 MAJOR_HOLIDAY_CURRENCIES: frozenset[str] = frozenset({"USD", "EUR", "GBP", "JPY"})
 BANK_HOLIDAY_KEYWORDS: tuple[str, ...] = ("bank holiday", "market holiday")
+GLOBAL_HOLIDAY_KEYWORDS: tuple[str, ...] = ("new year", "christmas", "xmas", "global")
 
 # Ambang klasifikasi exact-Decimal untuk Indikator Pendukung Pra-Rilis (Tahap 1 Auto)
 LIVE_MIN_REFRESH_INTERVAL_SECONDS: int = 10
@@ -211,6 +212,7 @@ INDICATORS: dict[str, IndicatorSpec] = {
         plausible_max=Decimal("2.0"),
         ff_title_patterns=("core cpi m/m", "core consumer price index m/m"),
         exclude_substrings=("n.s.a.", "median", "cleveland", "trimmed"),
+        placeholder="mis. 0,3%",
     ),
     "HEADLINE_CPI_MOM": IndicatorSpec(
         key="HEADLINE_CPI_MOM",
@@ -223,6 +225,7 @@ INDICATORS: dict[str, IndicatorSpec] = {
         plausible_max=Decimal("2.5"),
         ff_title_patterns=("cpi m/m", "consumer price index m/m"),
         exclude_substrings=("core", "n.s.a.", "median", "cleveland", "trimmed"),
+        placeholder="mis. 0,3%",
     ),
     "CORE_CPI_YOY": IndicatorSpec(
         key="CORE_CPI_YOY",
@@ -235,6 +238,7 @@ INDICATORS: dict[str, IndicatorSpec] = {
         plausible_max=Decimal("12.0"),
         ff_title_patterns=("core cpi y/y", "core consumer price index y/y"),
         exclude_substrings=("n.s.a.", "median", "cleveland", "trimmed"),
+        placeholder="mis. 2,8%",
     ),
     "HEADLINE_CPI_YOY": IndicatorSpec(
         key="HEADLINE_CPI_YOY",
@@ -247,6 +251,7 @@ INDICATORS: dict[str, IndicatorSpec] = {
         plausible_max=Decimal("15.0"),
         ff_title_patterns=("cpi y/y", "consumer price index y/y"),
         exclude_substrings=("core", "n.s.a.", "median", "cleveland", "trimmed"),
+        placeholder="mis. 2,8%",
     ),
     "CORE_PPI_MOM": IndicatorSpec(
         key="CORE_PPI_MOM",
@@ -258,6 +263,7 @@ INDICATORS: dict[str, IndicatorSpec] = {
         plausible_min=Decimal("-2.5"),
         plausible_max=Decimal("2.5"),
         ff_title_patterns=("core ppi m/m", "core producer price index m/m"),
+        placeholder="mis. 0,3%",
     ),
     "HEADLINE_PPI_MOM": IndicatorSpec(
         key="HEADLINE_PPI_MOM",
@@ -270,6 +276,7 @@ INDICATORS: dict[str, IndicatorSpec] = {
         plausible_max=Decimal("3.0"),
         ff_title_patterns=("ppi m/m", "producer price index m/m"),
         exclude_substrings=("core",),
+        placeholder="mis. 0,3%",
     ),
     "CORE_PCE_MOM": IndicatorSpec(
         key="CORE_PCE_MOM",
@@ -281,6 +288,7 @@ INDICATORS: dict[str, IndicatorSpec] = {
         plausible_min=Decimal("-1.5"),
         plausible_max=Decimal("2.0"),
         ff_title_patterns=("core pce price index m/m", "core pce m/m"),
+        placeholder="mis. 0,3%",
     ),
     "HEADLINE_PCE_MOM": IndicatorSpec(
         key="HEADLINE_PCE_MOM",
@@ -293,6 +301,7 @@ INDICATORS: dict[str, IndicatorSpec] = {
         plausible_max=Decimal("2.5"),
         ff_title_patterns=("pce price index m/m", "pce m/m"),
         exclude_substrings=("core", "real", "trimmed"),
+        placeholder="mis. 0,3%",
     ),
     "CORE_PCE_YOY": IndicatorSpec(
         key="CORE_PCE_YOY",
@@ -305,6 +314,7 @@ INDICATORS: dict[str, IndicatorSpec] = {
         plausible_max=Decimal("10.0"),
         ff_title_patterns=("core pce price index y/y", "core pce y/y"),
         exclude_substrings=("real", "trimmed"),
+        placeholder="mis. 2,8%",
     ),
     "HEADLINE_PCE_YOY": IndicatorSpec(
         key="HEADLINE_PCE_YOY",
@@ -317,6 +327,7 @@ INDICATORS: dict[str, IndicatorSpec] = {
         plausible_max=Decimal("12.0"),
         ff_title_patterns=("pce price index y/y", "pce y/y"),
         exclude_substrings=("core", "real", "trimmed"),
+        placeholder="mis. 2,8%",
     ),
     # --- Ketenagakerjaan ---
     "NFP": IndicatorSpec(
@@ -334,6 +345,7 @@ INDICATORS: dict[str, IndicatorSpec] = {
             "non-farm payrolls",
         ),
         exclude_substrings=("adp", "private", "government", "manufacturing"),
+        placeholder="mis. 180K",
     ),
     "UNEMPLOYMENT_RATE": IndicatorSpec(
         key="UNEMPLOYMENT_RATE",
@@ -346,6 +358,7 @@ INDICATORS: dict[str, IndicatorSpec] = {
         plausible_max=Decimal("15.0"),
         ff_title_patterns=("unemployment rate",),
         exclude_substrings=("u6", "u-6"),
+        placeholder="mis. 4,1%",
     ),
     "AVG_HOURLY_EARNINGS_MOM": IndicatorSpec(
         key="AVG_HOURLY_EARNINGS_MOM",
@@ -357,6 +370,7 @@ INDICATORS: dict[str, IndicatorSpec] = {
         plausible_min=Decimal("-1.5"),
         plausible_max=Decimal("2.0"),
         ff_title_patterns=("average hourly earnings m/m",),
+        placeholder="mis. 0,3%",
     ),
     "INITIAL_JOBLESS_CLAIMS": IndicatorSpec(
         key="INITIAL_JOBLESS_CLAIMS",
@@ -369,6 +383,7 @@ INDICATORS: dict[str, IndicatorSpec] = {
         plausible_max=Decimal("1500.0"),
         ff_title_patterns=("unemployment claims", "initial jobless claims"),
         exclude_substrings=("continuing", "4-week"),
+        placeholder="mis. 190K",
     ),
     # --- Pertumbuhan & Konsumsi (polarity = +1) ---
     "CORE_RETAIL_SALES_MOM": IndicatorSpec(
@@ -381,6 +396,7 @@ INDICATORS: dict[str, IndicatorSpec] = {
         plausible_min=Decimal("-5.0"),
         plausible_max=Decimal("5.0"),
         ff_title_patterns=("core retail sales m/m",),
+        placeholder="mis. 0,3%",
     ),
     "RETAIL_SALES_MOM": IndicatorSpec(
         key="RETAIL_SALES_MOM",
@@ -393,6 +409,7 @@ INDICATORS: dict[str, IndicatorSpec] = {
         plausible_max=Decimal("6.0"),
         ff_title_patterns=("retail sales m/m",),
         exclude_substrings=("core",),
+        placeholder="mis. 0,3%",
     ),
     "GDP_QOQ": IndicatorSpec(
         key="GDP_QOQ",
@@ -410,6 +427,7 @@ INDICATORS: dict[str, IndicatorSpec] = {
             "gdp q/q",
         ),
         exclude_substrings=("price index", "deflator"),
+        placeholder="mis. 2,5%",
     ),
     "ISM_MFG_PMI": IndicatorSpec(
         key="ISM_MFG_PMI",
@@ -422,6 +440,7 @@ INDICATORS: dict[str, IndicatorSpec] = {
         plausible_max=Decimal("75.0"),
         ff_title_patterns=("ism manufacturing pmi",),
         exclude_substrings=("prices", "employment", "new orders"),
+        placeholder="mis. 52,0",
     ),
     "ISM_SERVICES_PMI": IndicatorSpec(
         key="ISM_SERVICES_PMI",
@@ -434,6 +453,7 @@ INDICATORS: dict[str, IndicatorSpec] = {
         plausible_max=Decimal("75.0"),
         ff_title_patterns=("ism services pmi", "ism non-manufacturing pmi"),
         exclude_substrings=("prices", "employment", "new orders"),
+        placeholder="mis. 52,0",
     ),
 }
 

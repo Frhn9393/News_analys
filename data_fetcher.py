@@ -23,6 +23,7 @@ from config import (
     DYNAMIC_BYPASS_PRE_RELEASE_SECONDS,
     FF_CACHE_TTL_SECONDS,
     FF_CALENDAR_URL,
+    GLOBAL_HOLIDAY_KEYWORDS,
     IGNORED_NON_XAU_KEYWORDS,
     INDICATOR_TO_BUNDLE,
     INDICATORS,
@@ -60,6 +61,7 @@ from utils import (
     safe_read_json,
     sanitize_secrets,
     to_et,
+    to_wib,
 )
 
 USER_AGENT: str = "XAUUSD-News-Analyzer/1.0 (Quantitative Economic Calendar Client)"
@@ -256,50 +258,100 @@ def _safe_parse_optional_field(raw_val: Any, indicator_key: Optional[str]) -> Op
         return None
 
 
-def detect_thin_liquidity_from_holidays(
+def find_thin_liquidity_holidays(
     bank_holidays: Sequence[CalendarEvent],
     *,
     reference_utc: Optional[datetime] = None,
-) -> tuple[bool, Optional[str]]:
-    """Deteksi kondisi THIN_LIQUIDITY dari Bank Holiday USD atau >=2 EUR/GBP/JPY (H / H+1)."""
+) -> tuple[bool, Optional[str], tuple[CalendarEvent, ...]]:
+    """Deteksi THIN_LIQUIDITY (48 jam) dari Bank Holiday USD/Global (H..H+2) atau >=2 mayor (H/H+1)."""
     if not bank_holidays:
-        return False, None
+        return False, None, ()
 
     ref_time = reference_utc if reference_utc is not None else now_utc()
     today_et = to_et(ref_time).date()
-    tomorrow_et = today_et + timedelta(days=1)
+    today_wib = to_wib(ref_time).date()
+    window_48h_dates = {
+        today_et,
+        today_et + timedelta(days=1),
+        today_et + timedelta(days=2),
+        today_wib,
+        today_wib + timedelta(days=1),
+        today_wib + timedelta(days=2),
+    }
+    window_24h_dates = {
+        today_et,
+        today_et + timedelta(days=1),
+        today_wib,
+        today_wib + timedelta(days=1),
+    }
 
-    matched_holidays: list[CalendarEvent] = []
-    window_currencies: set[str] = set()
+    matched_by_key: dict[tuple[str, str], CalendarEvent] = {}
+    window_24h_currencies: set[str] = set()
+    usd_or_global_hit = False
 
     for evt in bank_holidays:
         if evt.category != EventCategory.BANK_HOLIDAY:
             continue
         curr = evt.country.strip().upper()
-        if curr not in MAJOR_HOLIDAY_CURRENCIES:
-            continue
         evt_date = to_et(evt.timestamp_utc).date()
-        if evt_date in (today_et, tomorrow_et):
-            matched_holidays.append(evt)
-            window_currencies.add(curr)
+        low_title = _normalize_title(evt.title)
+        is_global_kw = any(kw in low_title for kw in GLOBAL_HOLIDAY_KEYWORDS)
+        is_usd_or_global = (curr == "USD") or is_global_kw
 
-    non_usd_count = len(window_currencies & {"EUR", "GBP", "JPY"})
-    should_suggest = ("USD" in window_currencies) or (non_usd_count >= 2)
+        in_48h = evt_date in window_48h_dates
+        in_24h = evt_date in window_24h_dates
+        if not in_48h:
+            continue
+        if curr not in MAJOR_HOLIDAY_CURRENCIES and not is_global_kw:
+            continue
+
+        dedup_key = (curr, evt_date.isoformat())
+        normalized_evt = replace(
+            evt,
+            timestamp_et=BANK_HOLIDAY_TIME_LABEL,
+            timestamp_wib=BANK_HOLIDAY_TIME_LABEL,
+        )
+
+        if is_usd_or_global and in_48h:
+            usd_or_global_hit = True
+            matched_by_key[dedup_key] = normalized_evt
+        elif in_24h and curr in MAJOR_HOLIDAY_CURRENCIES:
+            window_24h_currencies.add(curr)
+            matched_by_key[dedup_key] = normalized_evt
+
+    major_24h_count = len(window_24h_currencies & MAJOR_HOLIDAY_CURRENCIES)
+    should_suggest = usd_or_global_hit or (major_24h_count >= 2)
     if not should_suggest:
-        return False, None
+        return False, None, ()
 
+    detected = tuple(
+        sorted(matched_by_key.values(), key=lambda e: (e.timestamp_utc, e.country, e.title))
+    )
     details = sorted(
         {
-            f"{evt.country} ({to_et(evt.timestamp_utc).date().isoformat()}: {evt.title})"
-            for evt in matched_holidays
+            f"{evt.country} ({to_et(evt.timestamp_utc).date().isoformat()}: {evt.title} — {BANK_HOLIDAY_TIME_LABEL})"
+            for evt in detected
         }
     )
     alert = (
-        "PERINGATAN LIKUIDITAS TIPIS (BANK HOLIDAY H / H+1): Terdeteksi libur bank pada "
+        "PERINGATAN LIKUIDITAS TIPIS (LIBUR BANK 48 JAM H / H+1 / H+2): Terdeteksi libur bank pada "
         f"{', '.join(details)}. Spread rawan melebar & rawan whipsaw — disarankan "
         "menggunakan regime THIN_LIQUIDITY (batas +/-0.90)."
     )
-    return True, alert
+    return True, alert, detected
+
+
+def detect_thin_liquidity_from_holidays(
+    bank_holidays: Sequence[CalendarEvent],
+    *,
+    reference_utc: Optional[datetime] = None,
+) -> tuple[bool, Optional[str]]:
+    """Wrapper kompatibilitas 2-tuple untuk deteksi THIN_LIQUIDITY (48 jam)."""
+    suggest, alert, _ = find_thin_liquidity_holidays(
+        bank_holidays,
+        reference_utc=reference_utc,
+    )
+    return suggest, alert
 
 
 def group_events_by_timestamp(events: Sequence[CalendarEvent]) -> tuple[EventGroup, ...]:
@@ -486,7 +538,7 @@ def enrich_schedule_with_forexfactory(
         sorted(holiday_map.values(), key=lambda evt: (evt.timestamp_utc, evt.country))
     )
 
-    suggest_thin, thin_alert = detect_thin_liquidity_from_holidays(
+    suggest_thin, thin_alert, detected_hols = find_thin_liquidity_holidays(
         merged_holidays,
         reference_utc=reference_utc,
     )
@@ -513,6 +565,7 @@ def enrich_schedule_with_forexfactory(
         bank_holidays=merged_holidays,
         suggest_thin_liquidity=suggest_thin,
         thin_liquidity_alert=thin_alert,
+        detected_holidays=detected_hols,
     )
 
 
@@ -785,7 +838,7 @@ class BiquoteProvider(BaseCalendarProvider):
         )
 
         if cache_fresh and not bypass_for_upcoming:
-            suggest_thin, thin_alert = detect_thin_liquidity_from_holidays(
+            suggest_thin, thin_alert, detected_hols = find_thin_liquidity_holidays(
                 cached_holidays, reference_utc=current_utc
             )
             return ScheduleFetchResult(
@@ -799,6 +852,7 @@ class BiquoteProvider(BaseCalendarProvider):
                 bank_holidays=cached_holidays,
                 suggest_thin_liquidity=suggest_thin,
                 thin_liquidity_alert=thin_alert,
+                detected_holidays=detected_hols,
             )
 
         today = current_utc.date()
@@ -809,7 +863,7 @@ class BiquoteProvider(BaseCalendarProvider):
             payload = self._query_raw(from_str, to_str, timeout=PROVIDER_TIMEOUT)
             self._write_cache(payload, current_utc)
             events, holidays = self._parse_rows(payload)
-            suggest_thin, thin_alert = detect_thin_liquidity_from_holidays(
+            suggest_thin, thin_alert, detected_hols = find_thin_liquidity_holidays(
                 holidays, reference_utc=current_utc
             )
             return ScheduleFetchResult(
@@ -823,6 +877,7 @@ class BiquoteProvider(BaseCalendarProvider):
                 bank_holidays=holidays,
                 suggest_thin_liquidity=suggest_thin,
                 thin_liquidity_alert=thin_alert,
+                detected_holidays=detected_hols,
             )
         except ProviderFallbackError as exc:
             fetch_error = str(exc)
@@ -832,7 +887,7 @@ class BiquoteProvider(BaseCalendarProvider):
             warnings_list.append(
                 f"PERINGATAN: {fetch_error} Menggunakan cache lama dari {stale_ts}."
             )
-            suggest_thin, thin_alert = detect_thin_liquidity_from_holidays(
+            suggest_thin, thin_alert, detected_hols = find_thin_liquidity_holidays(
                 cached_holidays, reference_utc=current_utc
             )
             return ScheduleFetchResult(
@@ -846,6 +901,7 @@ class BiquoteProvider(BaseCalendarProvider):
                 bank_holidays=cached_holidays,
                 suggest_thin_liquidity=suggest_thin,
                 thin_liquidity_alert=thin_alert,
+                detected_holidays=detected_hols,
             )
 
         warnings_list.append(
@@ -1071,7 +1127,7 @@ class ForexFactoryProvider(BaseCalendarProvider):
             and (current_utc - cached_at).total_seconds() < self.ttl_seconds
         ):
             events, holidays = self._parse_ff_events(cached_rows)
-            suggest_thin, thin_alert = detect_thin_liquidity_from_holidays(
+            suggest_thin, thin_alert, detected_hols = find_thin_liquidity_holidays(
                 holidays, reference_utc=current_utc
             )
             return ScheduleFetchResult(
@@ -1085,6 +1141,7 @@ class ForexFactoryProvider(BaseCalendarProvider):
                 bank_holidays=holidays,
                 suggest_thin_liquidity=suggest_thin,
                 thin_liquidity_alert=thin_alert,
+                detected_holidays=detected_hols,
             )
 
         fetch_error: Optional[str] = None
@@ -1105,7 +1162,7 @@ class ForexFactoryProvider(BaseCalendarProvider):
                 else:
                     self._write_cache(payload, current_utc)
                     events, holidays = self._parse_ff_events(payload)
-                    suggest_thin, thin_alert = detect_thin_liquidity_from_holidays(
+                    suggest_thin, thin_alert, detected_hols = find_thin_liquidity_holidays(
                         holidays, reference_utc=current_utc
                     )
                     return ScheduleFetchResult(
@@ -1119,6 +1176,7 @@ class ForexFactoryProvider(BaseCalendarProvider):
                         bank_holidays=holidays,
                         suggest_thin_liquidity=suggest_thin,
                         thin_liquidity_alert=thin_alert,
+                        detected_holidays=detected_hols,
                     )
         except (requests.RequestException, ValueError) as exc:
             fetch_error = f"Gagal mengambil data ForexFactory: {sanitize_secrets(str(exc))}"
@@ -1129,7 +1187,7 @@ class ForexFactoryProvider(BaseCalendarProvider):
                 f"PERINGATAN: {fetch_error} Menggunakan cache lama dari {stale_ts}."
             )
             events, holidays = self._parse_ff_events(cached_rows)
-            suggest_thin, thin_alert = detect_thin_liquidity_from_holidays(
+            suggest_thin, thin_alert, detected_hols = find_thin_liquidity_holidays(
                 holidays, reference_utc=current_utc
             )
             return ScheduleFetchResult(
@@ -1143,6 +1201,7 @@ class ForexFactoryProvider(BaseCalendarProvider):
                 bank_holidays=holidays,
                 suggest_thin_liquidity=suggest_thin,
                 thin_liquidity_alert=thin_alert,
+                detected_holidays=detected_hols,
             )
 
         warnings_list.append(
@@ -1624,20 +1683,21 @@ def fetch_live_enriched_schedule(
                         return enrich_schedule_with_forexfactory(
                             primary_snap, ff_snap, reference_utc=current_utc
                         )
-                    suggest_thin, thin_alert = detect_thin_liquidity_from_holidays(
+                    suggest_thin, thin_alert, detected_hols = find_thin_liquidity_holidays(
                         hols, reference_utc=current_utc
                     )
                     return replace(
                         primary_snap,
                         suggest_thin_liquidity=suggest_thin,
                         thin_liquidity_alert=thin_alert,
+                        detected_holidays=detected_hols,
                     )
             elif settings.calendar_provider == CalendarProviderType.FOREXFACTORY:
                 ff = ForexFactoryProvider(settings.ff_cache_path)
                 ff_at, ff_rows = ff._read_cache()
                 if ff_rows is not None:
                     ff_evts, ff_hols = ff._parse_ff_events(ff_rows)
-                    suggest_thin, thin_alert = detect_thin_liquidity_from_holidays(
+                    suggest_thin, thin_alert, detected_hols = find_thin_liquidity_holidays(
                         ff_hols, reference_utc=current_utc
                     )
                     return ScheduleFetchResult(
@@ -1650,6 +1710,7 @@ def fetch_live_enriched_schedule(
                         bank_holidays=ff_hols,
                         suggest_thin_liquidity=suggest_thin,
                         thin_liquidity_alert=thin_alert,
+                        detected_holidays=detected_hols,
                     )
 
         schedule = fetch_enriched_schedule(

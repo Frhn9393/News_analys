@@ -11,9 +11,24 @@ const AUTO_WATCH_STORAGE_KEY = "xauusd_auto_watch_v1";
 const FOCUS_OUTPUT_STORAGE_KEY = "xauusd_focus_output_v1";
 const SOUND_ENABLED_STORAGE_KEY = "xauusd_sound_enabled_v1";
 const LIVE_HANDLED_KEYS_STORAGE_KEY = "xauusd_live_handled_keys_v1";
+const UNEXPORTED_JOURNAL_STORAGE_KEY = "xauusd_unexported_journal_count_v1";
 const POST_15M_CONFLICT_NOTE =
   "Setelah 15 menit, jika 4/4 checklist (DXY, US10Y, Spread, Candle M5) searah dengan Skor Akhir, pertimbangkan entry pullback FVG dengan 50% risiko normal.";
 const THIRTY_DAYS_MS = 30 * 24 * 60 * 60 * 1000;
+
+const REGIME_SHORT_LABELS = {
+  NORMAL: "Normal",
+  HAWKISH_FED: "Hawkish Fed",
+  DOVISH_FED: "Dovish Fed",
+  GEOPOLITICAL_RISK: "Geopolitik",
+  THIN_LIQUIDITY: "Likuiditas Tipis",
+};
+
+const TRADINGVIEW_LINKS = [
+  { match: "dxy", label: "DXY ↗", url: "https://www.tradingview.com/chart/?symbol=TVC%3ADXY" },
+  { match: "us10y", label: "US10Y ↗", url: "https://www.tradingview.com/chart/?symbol=TVC%3AUS10Y" },
+  { match: "candle m5", label: "XAUUSD ↗", url: "https://www.tradingview.com/chart/?symbol=OANDA%3AXAUUSD" },
+];
 
 const PILLAR_ICONS = {
   LABOR: `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>`,
@@ -39,6 +54,7 @@ const state = {
   evalMode: "pillar", // "pillar" | "simultaneous" | "single"
   activePillarKey: "LABOR",
   activeBundleKey: "NFP_BUNDLE",
+  activeRegimeKey: "NORMAL",
   prereleaseStore: {}, // { [pillarKey]: { [indKey]: { stance: 'hawkish'|'neutral'|'dovish'|'', note: '', manual: boolean } } }
   lastScorePayload: null,
   lastScoreResponse: null,
@@ -52,9 +68,12 @@ const state = {
   livePollTimer: null,
   liveCountdownTimer: null,
   liveTargetReleaseMs: null,
+  qualAlertReleaseMs: null,
+  qualAlertMetaBase: "",
   liveHandledKeys: new Set(),
   autoLeadingData: null,
   journalRows: [],
+  unexportedJournalCount: 0,
   pendingTelegramMode: "score",
   thresholdTimer: null,
   thresholdReqSeq: 0,
@@ -111,6 +130,10 @@ async function apiFetchJson(url, options = {}) {
 // ============================================================================
 // Jam Live WIB & ET (EST/EDT otomatis)
 // ============================================================================
+function normalizeColonTime(text) {
+  return String(text ?? "").replace(/(\d{2})\.(\d{2})\.(\d{2})/g, "$1:$2:$3");
+}
+
 function startDualClock() {
   const fmtWib = new Intl.DateTimeFormat("id-ID", {
     timeZone: "Asia/Jakarta",
@@ -119,7 +142,7 @@ function startDualClock() {
     hour: "2-digit",
     minute: "2-digit",
     second: "2-digit",
-    hour12: false,
+    hourCycle: "h23",
   });
   const fmtEt = new Intl.DateTimeFormat("en-US", {
     timeZone: "America/New_York",
@@ -128,13 +151,13 @@ function startDualClock() {
     hour: "2-digit",
     minute: "2-digit",
     second: "2-digit",
-    hour12: false,
+    hourCycle: "h23",
     timeZoneName: "short",
   });
   const tick = () => {
     const now = new Date();
-    $("clock-wib").textContent = fmtWib.format(now);
-    $("clock-et").textContent = fmtEt.format(now);
+    $("clock-wib").textContent = normalizeColonTime(fmtWib.format(now));
+    $("clock-et").textContent = normalizeColonTime(fmtEt.format(now));
   };
   tick();
   window.setInterval(tick, 1000);
@@ -505,11 +528,25 @@ function renderPrereleasePanel() {
 function updatePrereleaseSummaryBar() {
   const summary = computePrereleaseSummary(state.activePillarKey);
   const pill = $("prerelease-summary-pill");
+  const inlineBias = $("prerelease-summary-inline");
+  const openHint = $("prerelease-open-hint");
+  const detailsEl = $("prerelease-details");
   const text = $("prerelease-bias-text");
   const tally = $("prerelease-tally");
 
-  pill.textContent = summary.label;
+  const shortBias =
+    summary.code === "HAWKISH"
+      ? "HAWKISH USD"
+      : summary.code === "DOVISH"
+      ? "DOVISH USD"
+      : summary.code === "MIXED"
+      ? "CAMPURAN"
+      : "BELUM DIISI";
+
+  pill.textContent = shortBias;
   pill.className = `pill pill-${summary.tone === "red" ? "red" : summary.tone === "green" ? "green" : summary.tone === "amber" ? "amber" : "slate"}`;
+  if (inlineBias) inlineBias.textContent = `Bias: ${shortBias}`;
+  if (openHint && detailsEl) openHint.textContent = detailsEl.open ? "[Tutup]" : "[Buka/Isi]";
 
   text.textContent = summary.label;
   text.className = `bias-value tone-${summary.tone}`;
@@ -517,7 +554,7 @@ function updatePrereleaseSummaryBar() {
 }
 
 // ============================================================================
-// Rendering 4 Pilar, Mode Switch & Form Input Komponen (Tahap 2)
+// Rendering 4 Pilar (1-Row Pill Strip), Mode Switch & Form Input Komponen
 // ============================================================================
 function renderPillarCards() {
   const container = $("pillar-cards");
@@ -526,26 +563,19 @@ function renderPillarCards() {
   container.innerHTML = pillars
     .map((p) => {
       const isActive = p.key === state.activePillarKey;
-      const tags = p.bundles
-        .map((b) => `<span class="pillar-tag">${escapeHtml(b.short_label)}</span>`)
-        .join("");
       const tint = PILLAR_TINTS[p.key] || "rgba(56, 189, 248, 0.12)";
       return `
-        <button type="button" class="pillar-card" data-pillar-key="${escapeHtml(p.key)}" aria-pressed="${
+        <button type="button" class="pillar-pill-tab" data-pillar-key="${escapeHtml(p.key)}" aria-pressed="${
           isActive ? "true" : "false"
-        }" style="--card-accent:${escapeHtml(p.accent_color)};--card-tint:${tint};">
-          <div class="pillar-card-head">
-            <span class="pillar-card-title">${escapeHtml(p.title)}</span>
-            <span class="pillar-icon">${PILLAR_ICONS[p.key] || ""}</span>
-          </div>
-          <span class="pillar-card-sub">${escapeHtml(p.subtitle)}</span>
-          <div class="pillar-tag-row">${tags}</div>
+        }" title="${escapeHtml(p.subtitle)}" style="--card-accent:${escapeHtml(p.accent_color)};--card-tint:${tint};">
+          <span class="pillar-pill-icon">${PILLAR_ICONS[p.key] || ""}</span>
+          <span>${escapeHtml(p.short_title || p.title)}</span>
         </button>
       `;
     })
     .join("");
 
-  container.querySelectorAll(".pillar-card").forEach((card) => {
+  container.querySelectorAll(".pillar-pill-tab").forEach((card) => {
     card.addEventListener("click", () => {
       state.userPickedBundle = true;
       state.manualDirty = false;
@@ -606,6 +636,22 @@ function selectPillar(pillarKey, { bundleKey = null, prefillMap = null } = {}) {
   scheduleThresholdUpdate(true);
 }
 
+function getLivePrefillForBundle(bundleKey) {
+  const liveCompMap = state.liveWatchData?.prefilled_components?.[bundleKey]
+    || state.liveWatchData?.numeric_target?.prefilled_components?.[bundleKey];
+  if (!liveCompMap) return null;
+  const out = {};
+  for (const [indKey, entry] of Object.entries(liveCompMap)) {
+    out[indKey] = {
+      actual: entry.actual ?? "",
+      forecast: entry.forecast ?? "",
+      old_previous: entry.old_previous ?? "",
+      revised_previous: entry.revised_previous ?? entry.old_previous ?? "",
+    };
+  }
+  return Object.keys(out).length ? out : null;
+}
+
 function setEvalMode(mode, { prefillMap = null } = {}) {
   state.evalMode = mode;
   document.querySelectorAll(".seg-btn").forEach((btn) => {
@@ -613,18 +659,24 @@ function setEvalMode(mode, { prefillMap = null } = {}) {
   });
 
   $("pillar-selector-wrap").hidden = mode !== "pillar";
+  $("pillar-bundles-bar").hidden = mode !== "pillar";
   $("simultaneous-selector-wrap").hidden = mode !== "simultaneous";
   $("single-selector-wrap").hidden = mode !== "single";
 
   const captions = {
-    pillar: "Pilih pilar makro untuk menyiapkan data pendukung pra-rilis dan kalkulator sinyal.",
-    simultaneous: "Mode Serentak [2 Paket]: Evaluasi 2 paket bersamaan untuk deteksi konflik lintas-paket.",
-    single: "Mode 1 Indikator Bebas: Hitung 1 indikator ekonomi AS pilihan Anda pada bobot 100%.",
+    pillar: "",
+    simultaneous: "Evaluasi 2 paket bersamaan untuk deteksi konflik lintas-paket.",
+    single: "Hitung 1 indikator ekonomi AS pilihan Anda pada bobot 100%.",
   };
   $("workstation-mode-caption").textContent = captions[mode] || "";
 
+  let effectivePrefill = prefillMap;
+  if (!effectivePrefill && mode === "pillar" && !state.manualDirty) {
+    effectivePrefill = getLivePrefillForBundle(state.activeBundleKey);
+  }
+
   renderPrereleasePanel();
-  renderCalculatorInputs(prefillMap);
+  renderCalculatorInputs(effectivePrefill);
   scheduleThresholdUpdate(true);
 }
 
@@ -648,6 +700,7 @@ function getActiveBundleSpecsForForm() {
             polarity: ind.polarity,
             weight_pct: 100,
             is_revision_indicator: true,
+            placeholder: ind.placeholder,
           },
         ],
       },
@@ -683,7 +736,7 @@ function renderCalculatorInputs(prefillMap = null) {
       const rowsHtml = bundle.components
         .map((comp) => {
           const pf = prefillMap?.[comp.indicator_key] || {};
-          const ph = unitPlaceholder(comp.unit);
+          const ph = comp.placeholder || unitPlaceholder(comp.unit);
           const polLabel = comp.polarity > 0 ? "+ USD Kuat" : "- USD Lemah";
           const revClass = comp.is_revision_indicator ? "rev-highlight" : "";
           const revTag = comp.is_revision_indicator
@@ -739,11 +792,46 @@ function renderCalculatorInputs(prefillMap = null) {
   });
 }
 
+function renderRegimeChips() {
+  const container = $("regime-chips");
+  if (!container || !state.metadata?.regimes) return;
+  container.innerHTML = state.metadata.regimes
+    .map((r) => {
+      const shortLabel = REGIME_SHORT_LABELS[r.key] || r.label_id;
+      const isActive = r.key === state.activeRegimeKey;
+      return `
+        <button type="button" class="regime-chip" data-regime="${escapeHtml(r.key)}" aria-pressed="${
+          isActive ? "true" : "false"
+        }" title="${escapeHtml(r.label_id)} — SELL >= +${escapeHtml(r.bearish_threshold)} | BUY <= -${escapeHtml(r.bullish_threshold)}">${escapeHtml(shortLabel)}</button>
+      `;
+    })
+    .join("");
+
+  container.querySelectorAll(".regime-chip").forEach((chip) => {
+    chip.addEventListener("click", () => {
+      setActiveRegime(chip.dataset.regime);
+    });
+  });
+}
+
+function setActiveRegime(regimeKey) {
+  if (!regimeKey) return;
+  state.activeRegimeKey = regimeKey;
+  document.querySelectorAll(".regime-chip").forEach((chip) => {
+    chip.setAttribute("aria-pressed", chip.dataset.regime === regimeKey ? "true" : "false");
+  });
+  updateRegimeHintAndGuardrail();
+}
+
 function updateRegimeHintAndGuardrail() {
-  const regimeKey = $("select-regime").value;
+  const regimeKey = state.activeRegimeKey || "NORMAL";
   const regimeSpec = findRegimeSpec(regimeKey);
   $("regime-note-preview").textContent = regimeSpec ? regimeSpec.note : "";
-  $("threshold-regime-chip").textContent = regimeKey || "NORMAL";
+  $("threshold-regime-chip").textContent = REGIME_SHORT_LABELS[regimeKey] || regimeKey;
+  const cutoffEl = $("regime-cutoff-readout");
+  if (cutoffEl && regimeSpec) {
+    cutoffEl.textContent = `SELL >= +${regimeSpec.bearish_threshold} | BUY <= -${regimeSpec.bullish_threshold}`;
+  }
 
   const rawMult = $("input-multiplier").value.trim().replace(",", ".");
   const parsedNum = Number(rawMult);
@@ -882,9 +970,10 @@ function applyFocusOutputMode(enabled) {
     if (t1) t1.open = false;
     if (t2) t2.open = false;
   } else {
-    if (t1) t1.open = true;
+    // Tahap 1 tetap ringkas (collapsed) secara default agar layar tetap rapi
     if (t2) t2.open = true;
   }
+  updatePrereleaseSummaryBar();
 }
 
 function syncSoundButtonUi() {
@@ -935,15 +1024,45 @@ function startLiveCountdownTicker() {
   if (state.liveCountdownTimer) window.clearInterval(state.liveCountdownTimer);
   const tick = () => {
     const el = $("live-countdown");
-    if (!el) return;
-    if (!state.liveTargetReleaseMs) {
-      el.textContent = "--j --m --d";
-      return;
+    if (el) {
+      el.textContent = state.liveTargetReleaseMs
+        ? formatCountdownMs(state.liveTargetReleaseMs - Date.now())
+        : "--j --m --d";
     }
-    el.textContent = formatCountdownMs(state.liveTargetReleaseMs - Date.now());
+    const qMeta = $("qual-alert-meta");
+    if (qMeta && state.qualAlertReleaseMs && state.qualAlertMetaBase) {
+      qMeta.textContent = `${state.qualAlertMetaBase} • ${formatCountdownMs(
+        state.qualAlertReleaseMs - Date.now()
+      )}`;
+    }
   };
   tick();
   state.liveCountdownTimer = window.setInterval(tick, 1000);
+}
+
+function renderQualitativeAlertStrip(alertObj) {
+  const strip = $("qualitative-alert-strip");
+  if (!strip) return;
+  if (!alertObj) {
+    strip.hidden = true;
+    state.qualAlertReleaseMs = null;
+    state.qualAlertMetaBase = "";
+    return;
+  }
+
+  strip.hidden = false;
+  $("qual-alert-title").textContent = alertObj.title;
+  const wibShort = normalizeColonTime(String(alertObj.timestamp_wib || "").replace(":00 WIB", " WIB"));
+  const ms = Date.parse(alertObj.timestamp_utc);
+  state.qualAlertReleaseMs = Number.isNaN(ms) ? null : ms;
+  state.qualAlertMetaBase = wibShort;
+  $("qual-alert-meta").textContent = state.qualAlertReleaseMs
+    ? `${wibShort} • ${formatCountdownMs(state.qualAlertReleaseMs - Date.now())}`
+    : wibShort;
+
+  $("qual-guide-hawkish").textContent = alertObj.hawkish_summary || "";
+  $("qual-guide-dovish").textContent = alertObj.dovish_summary || "";
+  $("qual-guide-protocol").textContent = alertObj.protocol || "";
 }
 
 function updateLiveCommandBar(data) {
@@ -955,29 +1074,32 @@ function updateLiveCommandBar(data) {
   const concTag = $("live-concurrent-tag");
   const syncMeta = $("live-sync-meta");
 
-  const ws = state.autoWatchEnabled ? data?.watch_state || "WAITING" : "PAUSED";
+  const activeTarget = data?.numeric_target || data?.target_event || null;
+  const ws = state.autoWatchEnabled ? activeTarget?.watch_state || data?.watch_state || "WAITING" : "PAUSED";
   bar.dataset.state = ws;
 
   const badgeMap = {
     WAITING: ["state-waiting", "MENUNGGU RILIS"],
-    ARMED: ["state-armed", "AUTO-PANTAU AKTIF (ARMED)"],
-    POLLING_ACTUAL: ["state-polling", "MEMANTAU AKTUAL LIVE..."],
+    ARMED: ["state-armed", "ARMED"],
+    POLLING_ACTUAL: ["state-polling", "MEMANTAU LIVE..."],
     ACTUAL_READY: ["state-ready", "OUTPUT SIAP"],
-    QUALITATIVE_ONLY: ["state-qualitative", "EVENT KUALITATIF"],
-    PAUSED: ["state-paused", "AUTO-PANTAU NONAKTIF"],
+    QUALITATIVE_ONLY: ["state-qualitative", "KUALITATIF"],
+    PAUSED: ["state-paused", "NONAKTIF"],
   };
   const [cls, lbl] = badgeMap[ws] || badgeMap.WAITING;
   badge.className = `live-badge ${cls}`;
   statusText.textContent = lbl;
 
-  if (data?.target_event) {
-    titleEl.textContent = data.target_event.title;
-    timeEl.textContent = `${data.target_event.timestamp_wib} (${data.target_event.timestamp_et})`;
-    concTag.hidden = !data.target_event.is_concurrent;
-    const ms = Date.parse(data.target_event.timestamp_utc);
+  if (activeTarget) {
+    titleEl.textContent = activeTarget.title;
+    const wibDisp = normalizeColonTime(activeTarget.timestamp_wib);
+    const etDisp = normalizeColonTime(activeTarget.timestamp_et);
+    timeEl.textContent = `${wibDisp} (${etDisp})`;
+    concTag.hidden = !activeTarget.is_concurrent;
+    const ms = Date.parse(activeTarget.timestamp_utc);
     state.liveTargetReleaseMs = Number.isNaN(ms) ? null : ms;
   } else {
-    titleEl.textContent = "Tidak ada rilis USD Tier-1 terjadwal minggu ini.";
+    titleEl.textContent = "Tidak ada rilis USD Tier-1 minggu ini.";
     timeEl.textContent = "";
     concTag.hidden = true;
     state.liveTargetReleaseMs = null;
@@ -985,8 +1107,8 @@ function updateLiveCommandBar(data) {
 
   const cacheTxt = data?.from_cache ? (data.is_stale_cache ? "Cache Lama" : "Cache") : "Live";
   syncMeta.textContent = data?.last_synced_wib
-    ? `Sinkron: ${data.last_synced_wib} (${cacheTxt})`
-    : "Belum tersinkron";
+    ? `• ${normalizeColonTime(data.last_synced_wib)} (${cacheTxt})`
+    : "";
 }
 
 function renderQualitativeGuidancePanel(data) {
@@ -1048,7 +1170,7 @@ async function syncLiveWatch({ autoSelect = false, forceRefresh = false, manualT
   const btn = $("btn-sync-live-now");
   if (manualTrigger && btn) {
     btn.disabled = true;
-    btn.textContent = "Menyinkronkan...";
+    btn.textContent = "Sinkron...";
   }
 
   try {
@@ -1056,8 +1178,7 @@ async function syncLiveWatch({ autoSelect = false, forceRefresh = false, manualT
     if (!autoSelect && state.evalMode === "pillar" && state.activeBundleKey) {
       params.set("bundle_key", state.activeBundleKey);
     }
-    const selRegime = $("select-regime")?.value;
-    if (selRegime) params.set("regime", selRegime);
+    if (state.activeRegimeKey) params.set("regime", state.activeRegimeKey);
     params.set("multiplier", $("input-multiplier")?.value.trim() || "1.00");
     params.set("force_refresh", String(Boolean(forceRefresh)));
     if (state.evalMode === "pillar") {
@@ -1066,16 +1187,25 @@ async function syncLiveWatch({ autoSelect = false, forceRefresh = false, manualT
 
     const data = await apiFetchJson(`/api/live-watch?${params.toString()}`);
     state.liveWatchData = data;
-    updateThinLiquidityBanner(data.thin_liquidity_detected, data.thin_liquidity_alert);
+    updateThinLiquidityBanner(
+      data.thin_liquidity_detected,
+      data.thin_liquidity_alert,
+      data.detected_holidays
+    );
+    renderQualitativeAlertStrip(data.qualitative_alert);
     updateLiveCommandBar(data);
 
-    const tgt = data.target_event;
+    const tgt = data.numeric_target || data.target_event;
     if (!tgt) {
       if (manualTrigger) showToast("Belum ada jadwal USD Tier-1 minggu ini.", "info");
       return;
     }
 
-    // Auto-select Pilar & Paket target saat load awal (atau tombol Sinkronkan Sekarang bila tidak sedang edit manual)
+    const prefillSource = tgt.prefilled_components || data.prefilled_components || {};
+    const thresholdSource = tgt.thresholds || data.thresholds || {};
+    const autoSignalSource = tgt.auto_signal || data.auto_signal || null;
+
+    // Auto-select Pilar & Paket target numerik saat load awal (atau tombol Sinkronkan)
     if (
       tgt.category === "NUMERIC_BUNDLE" &&
       (autoSelect || manualTrigger) &&
@@ -1084,7 +1214,7 @@ async function syncLiveWatch({ autoSelect = false, forceRefresh = false, manualT
       const bKeys = tgt.bundle_keys || [];
       const mergedPrefill = {};
       for (const bk of bKeys) {
-        const compMap = data.prefilled_components?.[bk] || {};
+        const compMap = prefillSource[bk] || {};
         for (const [indKey, entry] of Object.entries(compMap)) {
           mergedPrefill[indKey] = {
             actual: entry.actual ?? "",
@@ -1106,6 +1236,7 @@ async function syncLiveWatch({ autoSelect = false, forceRefresh = false, manualT
           sBtn.setAttribute("aria-pressed", sBtn.dataset.mode === "pillar" ? "true" : "false");
         });
         $("pillar-selector-wrap").hidden = false;
+        $("pillar-bundles-bar").hidden = false;
         $("simultaneous-selector-wrap").hidden = true;
         $("single-selector-wrap").hidden = true;
         selectPillar(targetPillar, { bundleKey: bKeys[0], prefillMap: mergedPrefill });
@@ -1119,9 +1250,8 @@ async function syncLiveWatch({ autoSelect = false, forceRefresh = false, manualT
       data.watch_state === "ACTUAL_READY" &&
       !state.manualDirty
     ) {
-      // Tetap isi input dengan angka live ketika ACTUAL_READY tiba
       for (const bk of tgt.bundle_keys || []) {
-        const compMap = data.prefilled_components?.[bk] || {};
+        const compMap = prefillSource[bk] || {};
         for (const [indKey, entry] of Object.entries(compMap)) {
           const row = document.querySelector(`.comp-input-row[data-indicator="${indKey}"]`);
           if (!row) continue;
@@ -1140,23 +1270,23 @@ async function syncLiveWatch({ autoSelect = false, forceRefresh = false, manualT
     }
 
     // Tampilkan Peta Ambang Pra-Rilis langsung dari /api/live-watch (batalkan request lama)
-    const tMaps = Object.values(data.thresholds || {});
+    const tMaps = Object.values(thresholdSource);
     if (tMaps.length > 0 && !state.manualDirty) {
       state.thresholdReqSeq += 1;
       renderThresholdMapsArray(tMaps);
     }
 
     // Penanganan state QUALITATIVE_ONLY & ACTUAL_READY
-    if (data.watch_state === "QUALITATIVE_ONLY") {
+    if (data.watch_state === "QUALITATIVE_ONLY" && !data.numeric_target) {
       renderQualitativeGuidancePanel(data);
-    } else if (data.watch_state === "ACTUAL_READY" && data.auto_signal) {
+    } else if (data.watch_state === "ACTUAL_READY" && autoSignalSource) {
       state.lastScorePayload = {
         ...(tgt.bundle_keys?.length >= 2
           ? {
               bundles: tgt.bundle_keys.map((bk) => ({
                 bundle_key: bk,
                 readings: Object.fromEntries(
-                  Object.entries(data.prefilled_components?.[bk] || {}).map(([ik, ev]) => [
+                  Object.entries(prefillSource[bk] || {}).map(([ik, ev]) => [
                     ik,
                     {
                       actual: ev.actual,
@@ -1171,17 +1301,15 @@ async function syncLiveWatch({ autoSelect = false, forceRefresh = false, manualT
           : {
               bundle_key: tgt.primary_bundle_key,
               readings: Object.fromEntries(
-                Object.entries(data.prefilled_components?.[tgt.primary_bundle_key] || {}).map(
-                  ([ik, ev]) => [
-                    ik,
-                    {
-                      actual: ev.actual,
-                      forecast: ev.forecast,
-                      old_previous: ev.old_previous,
-                      revised_previous: ev.revised_previous,
-                    },
-                  ]
-                )
+                Object.entries(prefillSource[tgt.primary_bundle_key] || {}).map(([ik, ev]) => [
+                  ik,
+                  {
+                    actual: ev.actual,
+                    forecast: ev.forecast,
+                    old_previous: ev.old_previous,
+                    revised_previous: ev.revised_previous,
+                  },
+                ])
               ),
             }),
         market_regime: data.recommended_regime,
@@ -1191,7 +1319,7 @@ async function syncLiveWatch({ autoSelect = false, forceRefresh = false, manualT
           state.evalMode === "pillar" ? computePrereleaseSummary(state.activePillarKey).code : "UNSET",
       };
       state.lastScoreResponse = {
-        ...data.auto_signal,
+        ...autoSignalSource,
         dry_run: $("chk-dry-run").checked,
       };
       renderScoringOutput(state.lastScoreResponse);
@@ -1216,7 +1344,7 @@ async function syncLiveWatch({ autoSelect = false, forceRefresh = false, manualT
   } finally {
     if (manualTrigger && btn) {
       btn.disabled = false;
-      btn.textContent = "Sinkronkan Sekarang";
+      btn.textContent = "Sinkronkan";
     }
   }
 }
@@ -1239,7 +1367,7 @@ async function refreshThresholdMaps() {
       requests.push({
         bundle_key: bundleKey,
         forecasts,
-        market_regime: $("select-regime").value,
+        market_regime: state.activeRegimeKey,
         macro_multiplier: $("input-multiplier").value.trim() || "1.0",
         force_multiplier: $("chk-force-multiplier").checked,
       });
@@ -1305,7 +1433,7 @@ function collectScorePayload({ allowImplausible = false } = {}) {
     state.evalMode === "pillar" ? computePrereleaseSummary(state.activePillarKey).code : "UNSET";
 
   const base = {
-    market_regime: $("select-regime").value,
+    market_regime: state.activeRegimeKey,
     macro_multiplier: $("input-multiplier").value.trim() || "1.0",
     force_multiplier: $("chk-force-multiplier").checked,
     dry_run: $("chk-dry-run").checked,
@@ -1536,15 +1664,29 @@ function renderInteractiveChecklist(items) {
   const container = $("checklist-items");
   const cleanLabels = items.map((line) => line.replace(/^\[[ xX]\]\s*/, ""));
   container.innerHTML = cleanLabels
-    .map(
-      (label, i) => `
-      <label class="check-item" id="chk-wrap-${i}">
-        <input type="checkbox" class="pre-exec-check" data-check-idx="${i}">
-        <span>${escapeHtml(label)}</span>
-      </label>
-    `
-    )
+    .map((label, i) => {
+      const lowLabel = label.toLowerCase();
+      const tvSpec = TRADINGVIEW_LINKS.find((t) => lowLabel.includes(t.match));
+      const tvLinkHtml = tvSpec
+        ? `<a class="tv-link-chip" href="${escapeHtml(tvSpec.url)}" target="_blank" rel="noopener noreferrer" title="Buka chart ${escapeHtml(tvSpec.label.replace(" ↗", ""))} di TradingView">${escapeHtml(tvSpec.label)}</a>`
+        : "";
+      return `
+      <div class="check-item" id="chk-wrap-${i}">
+        <label class="check-item-label">
+          <input type="checkbox" class="pre-exec-check" data-check-idx="${i}">
+          <span>${escapeHtml(label)}</span>
+        </label>
+        ${tvLinkHtml}
+      </div>
+    `;
+    })
     .join("");
+
+  container.querySelectorAll(".tv-link-chip").forEach((link) => {
+    link.addEventListener("click", (e) => {
+      e.stopPropagation();
+    });
+  });
 
   const updateProgress = () => {
     const all = Array.from(container.querySelectorAll(".pre-exec-check"));
@@ -1702,10 +1844,17 @@ function impactBadgeHtml(category, label) {
   return `<span class="pill pill-slate">${escapeHtml(label)}</span>`;
 }
 
-function updateThinLiquidityBanner(detected, alertText) {
+function updateThinLiquidityBanner(detected, alertText, detectedHolidays = []) {
   const banner = $("thin-liquidity-banner");
   if (detected && alertText) {
-    $("thin-liquidity-text").textContent = alertText;
+    let display = alertText;
+    if (Array.isArray(detectedHolidays) && detectedHolidays.length > 0) {
+      const holList = detectedHolidays
+        .map((h) => `${h.country} ${h.title} (${h.horizon_label} • ${h.timestamp_wib})`)
+        .join(", ");
+      display = `Terdeteksi libur bank 48 jam: ${holList}. Spread rawan melebar — disarankan regime Likuiditas Tipis (±0.90).`;
+    }
+    $("thin-liquidity-text").textContent = display;
     banner.hidden = false;
   } else {
     banner.hidden = true;
@@ -1722,7 +1871,11 @@ async function loadUsdSchedule(forceRefresh = false) {
       `/api/schedule/usd?show_all=${showAll}&force_refresh=${forceRefresh}`
     );
     state.usdSchedule = data;
-    updateThinLiquidityBanner(data.thin_liquidity_detected, data.thin_liquidity_alert);
+    updateThinLiquidityBanner(
+      data.thin_liquidity_detected,
+      data.thin_liquidity_alert,
+      data.detected_holidays
+    );
     // Segarkan auto-hint ADP pada Pilar Tenaga Kerja bila tersedia
     if (state.activePillarKey === "LABOR") renderPrereleasePanel();
 
@@ -1861,6 +2014,7 @@ function loadBundleFromScheduleIntoWorkstation(primaryBundleKey, concurrentBundl
       btn.setAttribute("aria-pressed", btn.dataset.mode === "pillar" ? "true" : "false");
     });
     $("pillar-selector-wrap").hidden = false;
+    $("pillar-bundles-bar").hidden = false;
     $("simultaneous-selector-wrap").hidden = true;
     $("single-selector-wrap").hidden = true;
     selectPillar(targetPillar, { bundleKey: primaryBundleKey, prefillMap });
@@ -1980,14 +2134,44 @@ async function loadNonUsdRadar(forceRefresh = false) {
 // ============================================================================
 // Tab 4: Jurnal Kalibrasi 19 Kolom (localStorage + Export/Import CSV)
 // ============================================================================
+function updateUnexportedJournalBadge() {
+  const dot = $("journal-unexported-dot");
+  const tab = $("tab-journal");
+  const count = Number(state.unexportedJournalCount) || 0;
+  if (dot) dot.hidden = count <= 0;
+  if (tab) {
+    if (count > 0) {
+      const msg = `Belum diekspor: ${count} entri`;
+      tab.title = msg;
+      dot?.setAttribute("title", msg);
+    } else {
+      tab.removeAttribute("title");
+    }
+  }
+}
+
+function setUnexportedJournalCount(nextCount) {
+  state.unexportedJournalCount = Math.max(0, Number(nextCount) || 0);
+  try {
+    window.localStorage.setItem(UNEXPORTED_JOURNAL_STORAGE_KEY, String(state.unexportedJournalCount));
+  } catch {
+    // Abaikan kuota penuh
+  }
+  updateUnexportedJournalBadge();
+}
+
 function loadJournalFromStorage() {
   try {
     const raw = window.localStorage.getItem(JOURNAL_STORAGE_KEY);
     const parsed = raw ? JSON.parse(raw) : [];
     state.journalRows = Array.isArray(parsed) ? parsed : [];
+    const rawUnexp = Number(window.localStorage.getItem(UNEXPORTED_JOURNAL_STORAGE_KEY) || "0");
+    state.unexportedJournalCount = Number.isFinite(rawUnexp) && rawUnexp > 0 ? rawUnexp : 0;
   } catch {
     state.journalRows = [];
+    state.unexportedJournalCount = 0;
   }
+  updateUnexportedJournalBadge();
   renderJournalTable();
 }
 
@@ -2019,6 +2203,7 @@ function saveCurrentResultToJournal() {
   });
 
   persistJournalToStorage();
+  setUnexportedJournalCount(state.unexportedJournalCount + results.length);
   renderJournalTable();
   // Segarkan auto-read CPI/PPI pada Pilar CPI_PPI dan PCE
   if (state.evalMode === "pillar") renderPrereleasePanel();
@@ -2120,6 +2305,7 @@ async function exportJournalCsv() {
     link.click();
     link.remove();
     URL.revokeObjectURL(url);
+    setUnexportedJournalCount(0);
     showToast("news_journal.csv (utf-8-sig, 19 kolom) berhasil diunduh.", "success");
   } catch (err) {
     showToast(`Gagal mengekspor CSV: ${err.message}`, "error");
@@ -2216,18 +2402,11 @@ function populateSecondarySelectors() {
     )
     .join("");
 
-  const selRegime = $("select-regime");
-  selRegime.innerHTML = regimes
-    .map(
-      (r) =>
-        `<option value="${escapeHtml(r.key)}">${escapeHtml(r.label_id)} (SELL &gt;= +${escapeHtml(
-          r.bearish_threshold
-        )} | BUY &lt;= -${escapeHtml(r.bullish_threshold)})</option>`
-    )
-    .join("");
+  if (state.health?.thin_liquidity_detected) state.activeRegimeKey = "THIN_LIQUIDITY";
+  else if (state.health?.default_regime) state.activeRegimeKey = state.health.default_regime;
+  else state.activeRegimeKey = "NORMAL";
 
-  if (state.health?.thin_liquidity_detected) selRegime.value = "THIN_LIQUIDITY";
-  else if (state.health?.default_regime) selRegime.value = state.health.default_regime;
+  renderRegimeChips();
 
   if (state.health?.default_multiplier) {
     $("input-multiplier").value = state.health.default_multiplier;
@@ -2290,6 +2469,19 @@ async function bootstrap() {
     if (state.soundEnabled) playReadyChime();
   });
 
+  $("btn-toggle-qual-guide").addEventListener("click", () => {
+    const guide = $("qual-alert-guide");
+    const btn = $("btn-toggle-qual-guide");
+    const nextHidden = !guide.hidden;
+    guide.hidden = nextHidden;
+    btn.setAttribute("aria-expanded", String(!nextHidden));
+    btn.textContent = nextHidden ? "Lihat Panduan Hawkish/Dovish" : "Tutup Panduan";
+  });
+
+  $("prerelease-details").addEventListener("toggle", () => {
+    updatePrereleaseSummaryBar();
+  });
+
   $("btn-auto-leading").addEventListener("click", () => {
     loadAutoLeadingIndicators({ forceRefresh: true, overwriteManual: true, showToastFeedback: true });
   });
@@ -2329,7 +2521,6 @@ async function bootstrap() {
     renderCalculatorInputs();
     scheduleThresholdUpdate(true);
   });
-  $("select-regime").addEventListener("change", updateRegimeHintAndGuardrail);
   $("input-multiplier").addEventListener("input", updateRegimeHintAndGuardrail);
   $("chk-force-multiplier").addEventListener("change", () => scheduleThresholdUpdate(true));
 
@@ -2352,13 +2543,11 @@ async function bootstrap() {
   $("btn-prefill-schedule").addEventListener("click", handlePrefillFromScheduleClick);
   $("btn-save-journal").addEventListener("click", saveCurrentResultToJournal);
   $("btn-send-telegram").addEventListener("click", () => requestTelegramSend("score"));
-  $("btn-test-telegram").addEventListener("click", () => requestTelegramSend("test"));
 
   $("btn-apply-thin-regime").addEventListener("click", () => {
-    $("select-regime").value = "THIN_LIQUIDITY";
-    updateRegimeHintAndGuardrail();
+    setActiveRegime("THIN_LIQUIDITY");
     activateTab("tab-workstation");
-    showToast("Regime THIN_LIQUIDITY (batas ±0.90) diaktifkan.", "warning");
+    showToast("Regime Likuiditas Tipis (±0.90) diaktifkan.", "warning");
   });
 
   $("chk-show-all-usd").addEventListener("change", () => loadUsdSchedule(false));
@@ -2409,6 +2598,7 @@ async function bootstrap() {
     if (choice === "delete") {
       state.journalRows = [];
       persistJournalToStorage();
+      setUnexportedJournalCount(0);
       renderJournalTable();
       if (state.evalMode === "pillar") renderPrereleasePanel();
       showToast("Seluruh catatan jurnal berhasil dihapus.", "info");
@@ -2440,7 +2630,11 @@ async function bootstrap() {
 
     $("badge-pin").hidden = !health.pin_required;
 
-    updateThinLiquidityBanner(health.thin_liquidity_detected, health.thin_liquidity_alert);
+    updateThinLiquidityBanner(
+      health.thin_liquidity_detected,
+      health.thin_liquidity_alert,
+      health.detected_holidays
+    );
     populateSecondarySelectors();
     renderRadarCurrencyPills();
     selectPillar("LABOR", { bundleKey: "NFP_BUNDLE" });
