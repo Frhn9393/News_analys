@@ -1,0 +1,133 @@
+name: Telegram News Watcher (Setiap 15 Menit)
+
+on:
+  schedule:
+    # Setiap 15 menit, Senin–Jumat (mencakup sesi Asia, London, NY & FOMC dini hari WIB)
+    - cron: '*/15 * * * 1-5'
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: 'Mode latihan (tidak mengirim ke Telegram & tidak mengunci cache)'
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: telegram-news-watcher
+  cancel-in-progress: false
+
+jobs:
+  watch-and-alert:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Siapkan tanggal UTC & folder cache
+        id: meta
+        run: |
+          echo "today=$(date -u +%Y-%m-%d)" >> "$GITHUB_OUTPUT"
+          mkdir -p .watcher_cache
+
+      - name: Pulihkan cache deduplikasi harian
+        uses: actions/cache/restore@v4
+        with:
+          path: .watcher_cache/sent_keys.json
+          key: news-watcher-sent-keys-${{ steps.meta.outputs.today }}-${{ github.run_id }}
+          restore-keys: |
+            news-watcher-sent-keys-${{ steps.meta.outputs.today }}-
+            news-watcher-sent-keys-
+
+      - name: Jalankan News Watcher via Vercel API
+        id: watcher
+        env:
+          VERCEL_APP_URL: ${{ secrets.VERCEL_APP_URL }}
+          CRON_SECRET: ${{ secrets.CRON_SECRET }}
+          DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run || false }}
+        run: |
+          set -euo pipefail
+          if [ -z "${VERCEL_APP_URL:-}" ]; then
+            echo "::error::Secret VERCEL_APP_URL belum diatur di GitHub Repository Secrets."
+            exit 1
+          fi
+          if [ -z "${CRON_SECRET:-}" ]; then
+            echo "::error::Secret CRON_SECRET belum diatur di GitHub Repository Secrets."
+            exit 1
+          fi
+
+          BASE_URL="${VERCEL_APP_URL%/}"
+          CACHE_FILE=".watcher_cache/sent_keys.json"
+          if [ ! -f "$CACHE_FILE" ]; then
+            echo '[]' > "$CACHE_FILE"
+          fi
+
+          PAYLOAD="$(python3 - "$CACHE_FILE" <<'PY'
+          import json, os, sys
+          try:
+              existing = json.load(open(sys.argv[1], "r", encoding="utf-8"))
+              if not isinstance(existing, list):
+                  existing = []
+          except Exception:
+              existing = []
+          dry = os.environ["DRY_RUN"].lower() == "true"
+          print(json.dumps({"already_sent_keys": existing[-300:], "dry_run": dry}))
+          PY
+          )"
+
+          RESP_FILE="$(mktemp)"
+          HTTP_CODE="$(curl -sS -o "$RESP_FILE" -w "%{http_code}" \
+            -X POST "${BASE_URL}/api/cron/news-watcher" \
+            -H "Content-Type: application/json" \
+            -H "X-Cron-Secret: ${CRON_SECRET}" \
+            --max-time 30 \
+            -d "$PAYLOAD")"
+
+          echo "HTTP Status: ${HTTP_CODE}"
+          if [ "$HTTP_CODE" -ge 400 ]; then
+            cat "$RESP_FILE" | head -c 500
+            echo ""
+            echo "::error::Endpoint /api/cron/news-watcher gagal (HTTP ${HTTP_CODE})."
+            exit 1
+          fi
+
+          python3 - "$CACHE_FILE" "$RESP_FILE" "$GITHUB_OUTPUT" <<'PY'
+          import json, os, sys
+          cache_path, resp_path, out_path = sys.argv[1], sys.argv[2], sys.argv[3]
+          resp = json.load(open(resp_path, "r", encoding="utf-8"))
+          try:
+              existing = json.load(open(cache_path, "r", encoding="utf-8"))
+              if not isinstance(existing, list):
+                  existing = []
+          except Exception:
+              existing = []
+
+          newly_sent = resp.get("newly_sent_keys") or []
+          dry_run = os.environ["DRY_RUN"].lower() == "true"
+
+          summary = {
+              "ok": resp.get("ok"),
+              "dry_run": resp.get("dry_run"),
+              "checked_at_wib": resp.get("checked_at_wib"),
+              "recommended_regime": resp.get("recommended_regime"),
+              "newly_sent_count": len(newly_sent),
+              "errors": resp.get("errors") or [],
+          }
+          print(json.dumps(summary, ensure_ascii=False, indent=2))
+
+          should_save = bool(newly_sent) and not dry_run
+          if should_save:
+              merged = list(dict.fromkeys([*existing, *newly_sent]))[-300:]
+              with open(cache_path, "w", encoding="utf-8") as fh:
+                  json.dump(merged, fh, ensure_ascii=False, indent=2)
+
+          with open(out_path, "a", encoding="utf-8") as out:
+              out.write(f"should_save={'true' if should_save else 'false'}\n")
+          PY
+
+      - name: Simpan pembaruan cache deduplikasi
+        if: steps.watcher.outputs.should_save == 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: .watcher_cache/sent_keys.json
+          key: news-watcher-sent-keys-${{ steps.meta.outputs.today }}-${{ github.run_id }}-${{ github.run_attempt }}

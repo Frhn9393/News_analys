@@ -888,6 +888,11 @@ def load_settings(
     telegram_chat_id = os.getenv("TELEGRAM_CHAT_ID", "").strip()
     telegram_enabled = _parse_bool_env(os.getenv("TELEGRAM_ENABLED"), default=True)
     app_access_pin = os.getenv("APP_ACCESS_PIN", "").strip()
+    cron_secret = os.getenv("CRON_SECRET", "").strip()
+    web_app_url = (
+        os.getenv("WEB_APP_URL", "https://news-analys.vercel.app").strip().rstrip("/")
+        or "https://news-analys.vercel.app"
+    )
 
     raw_provider = os.getenv("CALENDAR_PROVIDER", "biquote").strip().lower()
     try:
@@ -937,6 +942,8 @@ def load_settings(
         macro_multiplier=macro_multiplier,
         market_regime=market_regime,
         app_access_pin=app_access_pin,
+        cron_secret=cron_secret,
+        web_app_url=web_app_url,
         is_vercel=in_vercel,
         config_warnings=tuple(warnings_list),
     )

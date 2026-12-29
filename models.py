@@ -475,6 +475,8 @@ class AppSettings:
     macro_multiplier: Decimal
     market_regime: MarketRegime
     app_access_pin: str = ""
+    cron_secret: str = ""
+    web_app_url: str = "https://news-analys.vercel.app"
     is_vercel: bool = False
     config_warnings: tuple[str, ...] = field(default_factory=tuple)
 
@@ -485,5 +487,6 @@ class AppSettings:
             self.finnhub_api_key,
             self.tradingeconomics_api_key,
             self.app_access_pin,
+            self.cron_secret,
         )
         return tuple(secret for secret in candidates if secret and len(secret.strip()) >= 4)

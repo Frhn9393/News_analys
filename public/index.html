@@ -29,7 +29,9 @@
         </div>
         <div class="status-dots">
           <span id="badge-runtime" class="status-dot-pill"><span class="dot dot-muted"></span><span>Memuat...</span></span>
-          <span id="badge-telegram" class="status-dot-pill"><span class="dot dot-muted"></span><span>Telegram</span></span>
+          <button type="button" id="badge-telegram" class="status-dot-pill status-btn" aria-haspopup="dialog" title="Klik untuk melihat status Bot Telegram &amp; konfigurasi Env Vars">
+            <span class="dot dot-muted"></span><span>Telegram</span>
+          </button>
           <span id="badge-pin" class="status-dot-pill" hidden><span class="dot dot-violet"></span><span>PIN Aktif</span></span>
         </div>
       </div>
@@ -194,6 +196,14 @@
 
                 <form id="score-form" novalidate>
                   <div id="bundle-inputs-container" class="bundle-inputs-stack"></div>
+
+                  <div class="auto-tg-row">
+                    <label class="checkbox-inline auto-tg-toggle" for="chk-auto-telegram">
+                      <input type="checkbox" id="chk-auto-telegram">
+                      <span>Kirim Otomatis ke Telegram saat Hitung</span>
+                    </label>
+                    <span id="auto-tg-hint" class="field-hint">Otomatis dinonaktifkan saat Mode Latihan (Dry-Run) aktif.</span>
+                  </div>
 
                   <div class="form-actions">
                     <button type="submit" id="btn-calculate" class="btn btn-gold">
@@ -465,6 +475,17 @@
     <form method="dialog" class="dialog-actions">
       <button type="submit" value="cancel" class="btn btn-secondary" autofocus>Batal</button>
       <button type="submit" value="delete" class="btn btn-danger">Ya, Hapus Semua</button>
+    </form>
+  </dialog>
+
+  <dialog id="dialog-telegram-status" class="modal-dialog" aria-labelledby="tg-status-title" closedby="any">
+    <h1 id="tg-status-title" class="dialog-title">Status Bot Telegram &amp; Otomasi</h1>
+    <p id="tg-status-summary" class="dialog-desc">Memeriksa konfigurasi server...</p>
+    <ul id="tg-env-status-list" class="env-status-list" aria-label="Status Environment Variables"></ul>
+    <p class="field-hint">Nilai token/rahasia tidak pernah dikirim atau ditampilkan di browser.</p>
+    <form method="dialog" class="dialog-actions">
+      <button type="button" id="btn-modal-test-tg" class="btn btn-gold">Tes Telegram</button>
+      <button type="submit" value="close" class="btn btn-secondary" autofocus>Tutup</button>
     </form>
   </dialog>
 

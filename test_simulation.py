@@ -1856,10 +1856,458 @@ def test_api_pillars_thresholds_and_bank_holiday_all_day_label() -> None:
 
 
 # ==============================================================================
+# 15. Pengujian Otomasi Telegram Cron (/api/cron/*), Dedup & Panduan 15 Menit
+# ==============================================================================
+def test_cron_endpoints_auth_503_401_and_bearer() -> None:
+    """Verifikasi /api/cron/* mengembalikan 503 bila belum diset, 401 bila salah, & terima Bearer."""
+    client = TestClient(fastapi_app)
+
+    # 1. CRON_SECRET belum dikonfigurasi -> HTTP 503
+    with patch.dict(os.environ, {"CRON_SECRET": ""}):
+        r_mb = client.post("/api/cron/morning-briefing", json={"dry_run": True})
+        r_nw = client.post("/api/cron/news-watcher", json={"dry_run": True})
+        assert r_mb.status_code == 503
+        assert r_nw.status_code == 503
+
+    # 2. CRON_SECRET diset -> tanpa header / salah header -> HTTP 401
+    with patch.dict(os.environ, {"CRON_SECRET": "TEST_CRON_SECRET_999"}):
+        assert client.post("/api/cron/morning-briefing", json={"dry_run": True}).status_code == 401
+        assert (
+            client.post(
+                "/api/cron/morning-briefing",
+                json={"dry_run": True},
+                headers={"X-Cron-Secret": "SALAH"},
+            ).status_code
+            == 401
+        )
+        assert client.post("/api/cron/news-watcher", json={"dry_run": True}).status_code == 401
+        assert (
+            client.post(
+                "/api/cron/news-watcher",
+                json={"dry_run": True},
+                headers={"Authorization": "Bearer SALAH"},
+            ).status_code
+            == 401
+        )
+
+        # 3. Header X-Cron-Secret & Bearer yang benar diterima (HTTP 200)
+        from models import NonUsdRadarResult, ScheduleFetchResult
+
+        empty_sched = ScheduleFetchResult(
+            provider="biquote",
+            events=(),
+            groups=(),
+            from_cache=True,
+            is_stale_cache=False,
+            fetched_at_utc=datetime(2026, 12, 30, 0, 0, tzinfo=TZ_UTC),
+        )
+        empty_radar = NonUsdRadarResult(
+            provider="forexfactory",
+            events=(),
+            from_cache=True,
+            is_stale_cache=False,
+            fetched_at_utc=datetime(2026, 12, 30, 0, 0, tzinfo=TZ_UTC),
+        )
+        with patch("api.index.fetch_enriched_schedule", return_value=empty_sched), patch(
+            "api.index.fetch_non_usd_radar", return_value=empty_radar
+        ):
+            ok_x = client.post(
+                "/api/cron/morning-briefing",
+                json={"dry_run": True, "send_if_empty": False},
+                headers={"X-Cron-Secret": "TEST_CRON_SECRET_999"},
+            )
+            assert ok_x.status_code == 200
+            assert ok_x.json()["skipped"] is True
+
+            ok_bearer = client.post(
+                "/api/cron/news-watcher",
+                json={"dry_run": True, "already_sent_keys": []},
+                headers={"Authorization": "Bearer TEST_CRON_SECRET_999"},
+            )
+            assert ok_bearer.status_code == 200
+            assert ok_bearer.json()["ok"] is True
+
+
+def test_cron_morning_briefing_content_escape_and_holiday_banner() -> None:
+    """Morning Briefing memuat agenda USD + ambang pra-rilis + Radar Non-USD + Holiday + escape HTML."""
+    from data_fetcher import group_events_by_timestamp
+    from models import CalendarEvent, NonUsdRadarEvent, NonUsdRadarResult, ScheduleFetchResult
+
+    client = TestClient(fastapi_app)
+    ref_utc = datetime(2026, 12, 30, 0, 0, 0, tzinfo=TZ_UTC)  # 07:00 WIB
+
+    claims_evt = CalendarEvent(
+        event_id="evt-claims-today",
+        title="Initial Jobless Claims",
+        country="USD",
+        impact="High",
+        timestamp_utc=datetime(2026, 12, 30, 13, 30, 0, tzinfo=TZ_UTC),
+        timestamp_et=format_et(datetime(2026, 12, 30, 13, 30, 0, tzinfo=TZ_UTC)),
+        timestamp_wib=format_wib(datetime(2026, 12, 30, 13, 30, 0, tzinfo=TZ_UTC)),
+        forecast_raw="215K",
+        previous_raw="210K",
+        actual_raw="",
+        forecast=Decimal("215"),
+        previous=Decimal("210"),
+        actual=None,
+        indicator_key="INITIAL_JOBLESS_CLAIMS",
+        bundle_key="INITIAL_JOBLESS_CLAIMS_RELEASE",
+        provider="biquote",
+        category=EventCategory.NUMERIC_BUNDLE,
+        xau_impact_label="TINGGI",
+    )
+    fomc_evt = CalendarEvent(
+        event_id="evt-fomc-today",
+        title="FOMC Meeting Minutes <live>",
+        country="USD",
+        impact="High",
+        timestamp_utc=datetime(2026, 12, 30, 15, 0, 0, tzinfo=TZ_UTC),
+        timestamp_et=format_et(datetime(2026, 12, 30, 15, 0, 0, tzinfo=TZ_UTC)),
+        timestamp_wib=format_wib(datetime(2026, 12, 30, 15, 0, 0, tzinfo=TZ_UTC)),
+        forecast_raw="",
+        previous_raw="",
+        actual_raw="",
+        forecast=None,
+        previous=None,
+        actual=None,
+        indicator_key=None,
+        bundle_key="FOMC_FED",
+        provider="forexfactory",
+        category=EventCategory.QUALITATIVE_HIGH,
+        xau_impact_label="TINGGI (KUALITATIF)",
+    )
+    sched = ScheduleFetchResult(
+        provider="biquote+forexfactory",
+        events=(claims_evt, fomc_evt),
+        groups=group_events_by_timestamp((claims_evt, fomc_evt)),
+        from_cache=False,
+        is_stale_cache=False,
+        fetched_at_utc=ref_utc,
+        suggest_thin_liquidity=True,
+        thin_liquidity_alert="Libur Bank USD besok — waspadai spread lebar.",
+    )
+    radar_evt = NonUsdRadarEvent(
+        event_id="rad-ecb",
+        currency="EUR",
+        title="ECB Rate Decision",
+        impact="High",
+        impact_label_id="TINGGI",
+        timestamp_utc=datetime(2026, 12, 30, 12, 15, 0, tzinfo=TZ_UTC),
+        timestamp_et=format_et(datetime(2026, 12, 30, 12, 15, 0, tzinfo=TZ_UTC)),
+        timestamp_wib=format_wib(datetime(2026, 12, 30, 12, 15, 0, tzinfo=TZ_UTC)),
+        forecast_raw="2.75%",
+        previous_raw="3.00%",
+        actual_raw="",
+        affected_pairs=("EURUSD", "EURJPY"),
+        xauusd_indirect_effect="Tidak Langsung (Sedang) — Bobot DXY ~57,6%",
+        provider="forexfactory",
+    )
+    radar = NonUsdRadarResult(
+        provider="forexfactory",
+        events=(radar_evt,),
+        from_cache=True,
+        is_stale_cache=False,
+        fetched_at_utc=ref_utc,
+    )
+
+    with patch.dict(
+        os.environ,
+        {
+            "CRON_SECRET": "TEST_CRON_SECRET_MB",
+            "WEB_APP_URL": "https://news-analys.vercel.app",
+        },
+    ), patch("api.index.now_utc", return_value=ref_utc), patch(
+        "api.index.fetch_enriched_schedule", return_value=sched
+    ), patch(
+        "api.index.fetch_non_usd_radar", return_value=radar
+    ):
+        resp = client.post(
+            "/api/cron/morning-briefing",
+            json={"dry_run": True},
+            headers={"X-Cron-Secret": "TEST_CRON_SECRET_MB"},
+        )
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["usd_event_count"] == 2
+        assert data["radar_event_count"] == 1
+        assert data["thin_liquidity_detected"] is True
+        assert data["recommended_regime"] == "THIN_LIQUIDITY"
+        preview = data["preview"]
+        assert "PERINGATAN LIKUIDITAS TIPIS" in preview
+        assert "Initial Jobless Claims" in preview
+        assert "FOMC Meeting Minutes &lt;live&gt;" in preview
+        assert "<live>" not in preview
+        assert "BUY &gt;=" in preview and "SELL &lt;=" in preview
+        assert "ECB Rate Decision" in preview
+        assert "https://news-analys.vercel.app" in preview
+
+
+def test_cron_news_watcher_pre_release_windows_and_dedup() -> None:
+    """Jendela T-20m memicu (numerik & kualitatif), T-60m diabaikan, & already_sent_keys dedup."""
+    from data_fetcher import group_events_by_timestamp
+    from models import CalendarEvent, ScheduleFetchResult
+
+    client = TestClient(fastapi_app)
+    ref_utc = datetime(2026, 12, 30, 13, 10, 0, tzinfo=TZ_UTC)
+
+    claims_20m = CalendarEvent(
+        event_id="claims-20m",
+        title="Initial Jobless Claims",
+        country="USD",
+        impact="High",
+        timestamp_utc=ref_utc + timedelta(minutes=20),
+        timestamp_et=format_et(ref_utc + timedelta(minutes=20)),
+        timestamp_wib=format_wib(ref_utc + timedelta(minutes=20)),
+        forecast_raw="215K",
+        previous_raw="210K",
+        actual_raw="",
+        forecast=Decimal("215"),
+        previous=Decimal("210"),
+        actual=None,
+        indicator_key="INITIAL_JOBLESS_CLAIMS",
+        bundle_key="INITIAL_JOBLESS_CLAIMS_RELEASE",
+        provider="biquote",
+        category=EventCategory.NUMERIC_BUNDLE,
+        xau_impact_label="TINGGI",
+    )
+    fomc_20m = CalendarEvent(
+        event_id="fomc-20m",
+        title="FOMC Meeting Minutes",
+        country="USD",
+        impact="High",
+        timestamp_utc=ref_utc + timedelta(minutes=20),
+        timestamp_et=format_et(ref_utc + timedelta(minutes=20)),
+        timestamp_wib=format_wib(ref_utc + timedelta(minutes=20)),
+        forecast_raw="",
+        previous_raw="",
+        actual_raw="",
+        forecast=None,
+        previous=None,
+        actual=None,
+        indicator_key=None,
+        bundle_key="FOMC_FED",
+        provider="forexfactory",
+        category=EventCategory.QUALITATIVE_HIGH,
+        xau_impact_label="TINGGI (KUALITATIF)",
+    )
+    gdp_60m = CalendarEvent(
+        event_id="gdp-60m",
+        title="Advance GDP q/q",
+        country="USD",
+        impact="High",
+        timestamp_utc=ref_utc + timedelta(minutes=60),
+        timestamp_et=format_et(ref_utc + timedelta(minutes=60)),
+        timestamp_wib=format_wib(ref_utc + timedelta(minutes=60)),
+        forecast_raw="2.8%",
+        previous_raw="2.5%",
+        actual_raw="",
+        forecast=Decimal("2.8"),
+        previous=Decimal("2.5"),
+        actual=None,
+        indicator_key="GDP_QOQ",
+        bundle_key="GDP_QOQ_RELEASE",
+        provider="biquote",
+        category=EventCategory.NUMERIC_BUNDLE,
+        xau_impact_label="TINGGI",
+    )
+
+    events = (claims_20m, fomc_20m, gdp_60m)
+    sched = ScheduleFetchResult(
+        provider="biquote+forexfactory",
+        events=events,
+        groups=group_events_by_timestamp(events),
+        from_cache=False,
+        is_stale_cache=False,
+        fetched_at_utc=ref_utc,
+    )
+
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        tmp_path = Path(tmp_dir)
+        test_settings = load_settings(base_dir=tmp_path)
+        from dataclasses import replace as dc_replace
+
+        patched_settings = dc_replace(
+            test_settings,
+            cron_secret="TEST_CRON_PRE_DEDUP",
+            telegram_bot_token="111222333:TEST_FAKE_BOT_TOKEN_AAA",
+            telegram_chat_id="999888777",
+            telegram_enabled=True,
+            web_app_url="https://news-analys.vercel.app",
+        )
+        mock_http_ok = MagicMock()
+        mock_http_ok.status_code = 200
+        mock_http_ok.json.return_value = {"ok": True}
+
+        with patch("api.index._get_settings", return_value=patched_settings), patch(
+            "api.index.now_utc", return_value=ref_utc
+        ), patch("api.index.fetch_enriched_schedule", return_value=sched), patch(
+            "requests.Session.post", return_value=mock_http_ok
+        ) as mock_post:
+            # 1. Panggilan pertama: memicu Claims (T-20m) & FOMC (T-20m), mengabaikan GDP (T-60m)
+            first_resp = client.post(
+                "/api/cron/news-watcher",
+                json={"already_sent_keys": [], "dry_run": False},
+                headers={"X-Cron-Secret": "TEST_CRON_PRE_DEDUP"},
+            )
+            assert first_resp.status_code == 200
+            first_data = first_resp.json()
+            assert first_data["newly_sent_keys"] == ["pre:claims-20m", "pre:fomc-20m"]
+            assert mock_post.call_count == 2
+
+            claims_alert = next(a for a in first_data["alerts_sent"] if a["key"] == "pre:claims-20m")
+            assert "Aktual &gt;= 221K" in claims_alert["preview"]
+            assert "Aktual &lt;= 209K" in claims_alert["preview"]
+            assert "SERENTAK" in claims_alert["preview"]
+
+            fomc_alert = next(a for a in first_data["alerts_sent"] if a["key"] == "pre:fomc-20m")
+            assert "Hawkish USD" in fomc_alert["preview"]
+            assert "15 menit" in fomc_alert["preview"]
+
+            # 2. Panggilan kedua dengan already_sent_keys -> 0 pengiriman duplikat
+            dup_resp = client.post(
+                "/api/cron/news-watcher",
+                json={"already_sent_keys": ["pre:claims-20m", "pre:fomc-20m"], "dry_run": False},
+                headers={"X-Cron-Secret": "TEST_CRON_PRE_DEDUP"},
+            )
+            assert dup_resp.status_code == 200
+            assert dup_resp.json()["newly_sent_keys"] == []
+            assert mock_post.call_count == 2
+
+
+def test_cron_news_watcher_post_release_autoscore_and_serentak() -> None:
+    """Auto-scoring T+0 menghitung exact Decimal & menggabungkan rilis [SERENTAK] + dedup."""
+    from dataclasses import replace as dc_replace
+    from data_fetcher import group_events_by_timestamp
+    from models import CalendarEvent, ScheduleFetchResult
+
+    client = TestClient(fastapi_app)
+    release_ts = datetime(2026, 12, 30, 13, 30, 0, tzinfo=TZ_UTC)
+    check_ts = release_ts + timedelta(minutes=3)  # T+3m (di dalam jendela -15..0)
+
+    # GDP panas (+1.00) + Claims naik tajam (-1.50) -> KONFLIK LINTAS-PAKET (TUNGGU 15 MENIT)
+    gdp_evt = CalendarEvent(
+        event_id="gdp-live",
+        title="Advance GDP q/q",
+        country="USD",
+        impact="High",
+        timestamp_utc=release_ts,
+        timestamp_et=format_et(release_ts),
+        timestamp_wib=format_wib(release_ts),
+        forecast_raw="3.0%",
+        previous_raw="2.8%",
+        actual_raw="3.3%",
+        forecast=Decimal("3.0"),
+        previous=Decimal("2.8"),
+        actual=Decimal("3.3"),
+        indicator_key="GDP_QOQ",
+        bundle_key="GDP_QOQ_RELEASE",
+        provider="biquote",
+        category=EventCategory.NUMERIC_BUNDLE,
+        xau_impact_label="TINGGI",
+    )
+    claims_evt = CalendarEvent(
+        event_id="claims-live",
+        title="Initial Jobless Claims",
+        country="USD",
+        impact="High",
+        timestamp_utc=release_ts,
+        timestamp_et=format_et(release_ts),
+        timestamp_wib=format_wib(release_ts),
+        forecast_raw="215K",
+        previous_raw="210K",
+        actual_raw="233K",
+        forecast=Decimal("215"),
+        previous=Decimal("210"),
+        actual=Decimal("233"),
+        indicator_key="INITIAL_JOBLESS_CLAIMS",
+        bundle_key="INITIAL_JOBLESS_CLAIMS_RELEASE",
+        provider="biquote",
+        category=EventCategory.NUMERIC_BUNDLE,
+        xau_impact_label="TINGGI",
+    )
+
+    events = (gdp_evt, claims_evt)
+    sched = ScheduleFetchResult(
+        provider="biquote",
+        events=events,
+        groups=group_events_by_timestamp(events),
+        from_cache=False,
+        is_stale_cache=False,
+        fetched_at_utc=check_ts,
+    )
+
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        base_settings = load_settings(base_dir=Path(tmp_dir))
+        patched_settings = dc_replace(
+            base_settings,
+            cron_secret="TEST_CRON_POST",
+            telegram_bot_token="111222333:TEST_FAKE_BOT_TOKEN_BBB",
+            telegram_chat_id="999888777",
+            telegram_enabled=True,
+        )
+        mock_http_ok = MagicMock()
+        mock_http_ok.status_code = 200
+        mock_http_ok.json.return_value = {"ok": True}
+
+        with patch("api.index._get_settings", return_value=patched_settings), patch(
+            "api.index.now_utc", return_value=check_ts
+        ), patch("api.index.fetch_enriched_schedule", return_value=sched), patch(
+            "requests.Session.post", return_value=mock_http_ok
+        ):
+            resp = client.post(
+                "/api/cron/news-watcher",
+                json={"already_sent_keys": [], "dry_run": False},
+                headers={"X-Cron-Secret": "TEST_CRON_POST"},
+            )
+            assert resp.status_code == 200
+            data = resp.json()
+            assert data["newly_sent_keys"] == [
+                "post:GDP_QOQ_RELEASE:2026-12-30T13:30:00Z",
+                "post:INITIAL_JOBLESS_CLAIMS_RELEASE:2026-12-30T13:30:00Z",
+            ]
+            assert len(data["alerts_sent"]) == 1
+            alert = data["alerts_sent"][0]
+            assert alert["type"] == "post_release_simultaneous"
+            assert alert["has_cross_conflict"] is True
+            assert "KONFLIK LINTAS-PAKET (TUNGGU 15 MENIT)" in alert["preview"]
+            assert "pullback FVG" in alert["preview"]
+            assert "+1.00" in alert["preview"] and "-1.50" in alert["preview"]
+
+
+def test_conflict_post_15m_guidance_and_cron_secret_redaction() -> None:
+    """Panduan pasca-15m muncul pada KONFLIK & CRON_SECRET disensor menjadi [REDACTED]."""
+    _, _, ppi_conflict = _evaluate_ppi_scenarios()
+    tg_html = build_telegram_html(ppi_conflict)
+    assert "KONFLIK / CAMPURAN (TUNGGU 15 MENIT)" in tg_html
+    assert "Panduan Pasca-15 Menit" in tg_html
+    assert "pullback FVG" in tg_html
+    assert "50%" in tg_html
+
+    # Pastikan public/app.js memuat teks panduan yang sama untuk panel kuning Web UI
+    app_js = Path(__file__).resolve().parent.joinpath("public", "app.js").read_text(encoding="utf-8")
+    assert "Setelah 15 menit, jika 4/4 checklist (DXY, US10Y, Spread, Candle M5)" in app_js
+    assert "Kirim Otomatis ke Telegram saat Hitung" in (
+        Path(__file__).resolve().parent.joinpath("public", "index.html").read_text(encoding="utf-8")
+    )
+
+    # Pastikan CRON_SECRET & TELEGRAM_BOT_TOKEN selalu disensor oleh sanitize_secrets()
+    fake_cron = "SUPER_SECRET_CRON_TOKEN_ABC123"
+    with patch.dict(os.environ, {"CRON_SECRET": fake_cron}):
+        cleaned = sanitize_secrets(f"Gagal validasi {fake_cron} bot123456:AAFakeBotToken_XYZ")
+        assert fake_cron not in cleaned
+        assert "AAFakeBotToken_XYZ" not in cleaned
+        assert "[REDACTED]" in cleaned
+
+    # Pastikan vercel.json tidak memuat blok crons (sesuai batas Vercel Hobby)
+    vj = json.loads(Path(__file__).resolve().parent.joinpath("vercel.json").read_text(encoding="utf-8"))
+    assert "crons" not in vj
+
+
+# ==============================================================================
 # Runner Simulasi Visual Interaktif (`python test_simulation.py`)
 # ==============================================================================
 def run_visual_simulation() -> int:
-    """Jalankan seluruh 28 suite verifikasi dan tampilkan contoh dashboard Bahasa Indonesia."""
+    """Jalankan seluruh 33 suite verifikasi dan tampilkan contoh dashboard Bahasa Indonesia."""
     console = Console()
     console.print(Rule("[bold cyan]Sistem Analisis Berita XAUUSD — Verifikasi & Simulasi[/bold cyan]"))
 
@@ -1891,12 +2339,17 @@ def run_visual_simulation() -> int:
     test_calculate_trigger_thresholds_exact_decimal_across_all_regimes()
     test_confluence_detection_high_confluence_and_maximum_surprise()
     test_api_pillars_thresholds_and_bank_holiday_all_day_label()
+    test_cron_endpoints_auth_503_401_and_bearer()
+    test_cron_morning_briefing_content_escape_and_holiday_banner()
+    test_cron_news_watcher_pre_release_windows_and_dedup()
+    test_cron_news_watcher_post_release_autoscore_and_serentak()
+    test_conflict_post_15m_guidance_and_cron_secret_redaction()
 
     ppi_bull, ppi_bear, ppi_conflict = _evaluate_ppi_scenarios()
     nfp_conflict, nfp_soft_div, _ = _evaluate_nfp_conflict_scenarios()
     geo_pos, geo_neg = _evaluate_regime_asymmetry_scenarios()
 
-    console.print("[bold green]SELURUH 28 SUITE VERIFIKASI LOLOS TANPA ERROR.[/bold green]\n")
+    console.print("[bold green]SELURUH 33 SUITE VERIFIKASI LOLOS TANPA ERROR.[/bold green]\n")
 
     showcase = [
         ("Skenario 1A: PPI AS — Bullish XAUUSD (BUY)", ppi_bull),

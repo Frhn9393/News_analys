@@ -1709,3 +1709,80 @@ dialog::backdrop {
   gap: 0.55rem;
   margin-block-start: 0.35rem;
 }
+
+/* ============================================================================
+   Telegram Status Button, Auto-Send Toggle & Conflict 15m Guidance Note
+   ============================================================================ */
+.status-btn {
+  font-family: var(--font-sans);
+  cursor: pointer;
+  transition: border-color 0.14s ease, background-color 0.14s ease;
+}
+.status-btn:hover {
+  border-color: var(--border-hover);
+  background: var(--bg-elevated);
+  color: var(--text-primary);
+}
+.status-btn:focus-visible {
+  outline: 2px solid var(--gold);
+  outline-offset: 2px;
+}
+
+.auto-tg-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.45rem 0.75rem;
+  margin-block-start: 0.65rem;
+  padding: 0.52rem 0.75rem;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-inset);
+}
+
+.auto-tg-toggle {
+  font-weight: 600;
+  color: var(--text-primary);
+}
+.auto-tg-toggle:has(input:disabled) {
+  opacity: 0.52;
+  cursor: not-allowed;
+}
+.auto-tg-toggle:has(input:checked:not(:disabled)) {
+  color: var(--emerald-text);
+}
+
+.conflict-guidance-note {
+  margin: 0.5rem 0 0;
+  padding-block-start: 0.45rem;
+  border-block-start: 1px dashed rgba(245, 158, 11, 0.38);
+  font-size: 0.76rem;
+  line-height: 1.45;
+  color: var(--amber-text);
+}
+
+.env-status-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 0.42rem;
+}
+.env-status-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.6rem;
+  padding: 0.48rem 0.7rem;
+  border-radius: var(--radius-sm);
+  background: var(--bg-inset);
+  border: 1px solid var(--border-subtle);
+  font-size: 0.8rem;
+}
+.env-status-name {
+  font-family: var(--font-mono);
+  font-size: 0.76rem;
+  color: var(--text-primary);
+}

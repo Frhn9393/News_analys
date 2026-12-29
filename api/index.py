@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import hmac
 import sys
+from contextlib import suppress
+from datetime import datetime
 from decimal import Decimal
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Optional, Sequence
 
 ROOT_DIR: Path = Path(__file__).resolve().parent.parent
 if str(ROOT_DIR) not in sys.path:
@@ -40,6 +42,7 @@ from logger import (
 )
 from models import (
     AppSettings,
+    CalendarEvent,
     CrossBundleEvaluation,
     CrossBundleStatus,
     EventCategory,
@@ -57,6 +60,10 @@ from notifier import (
     TelegramNotifier,
     build_cross_bundle_telegram_html,
     build_telegram_html,
+    format_morning_briefing_html,
+    format_post_release_cross_bundle_html,
+    format_post_release_signal_html,
+    format_pre_release_alert_html,
 )
 from scoring_engine import (
     ScoringValidationError,
@@ -66,6 +73,7 @@ from scoring_engine import (
     evaluate_simultaneous_bundles,
 )
 from utils import (
+    atomic_write_json,
     check_plausibility,
     format_et,
     format_indicator_value,
@@ -74,12 +82,20 @@ from utils import (
     now_utc,
     parse_economic_value,
     quantize_decimal,
+    safe_read_json,
     sanitize_secrets,
     serialize_decimal,
     to_et,
+    to_wib,
 )
 
-APP_VERSION: str = "2.1.0"
+APP_VERSION: str = "2.2.0"
+CRON_PRE_MIN_SECONDS: int = 5 * 60
+CRON_PRE_MAX_SECONDS: int = 35 * 60
+CRON_POST_MIN_SECONDS: int = -15 * 60
+CRON_POST_MAX_SECONDS: int = 0
+CRON_FORCE_REFRESH_COOLDOWN_SECONDS: int = 60
+CRON_MAX_SAVED_KEYS: int = 500
 
 ORDERED_BUNDLE_KEYS: tuple[str, ...] = (
     "CPI_BUNDLE",
@@ -168,6 +184,20 @@ class JournalExportRequest(BaseModel):
     """Permintaan ekspor baris jurnal 19 kolom ke CSV utf-8-sig."""
 
     rows: list[dict[str, Any]] = Field(default_factory=list)
+
+
+class MorningBriefingRequest(BaseModel):
+    """Payload opsional untuk endpoint cron briefing pagi (07:00 WIB)."""
+
+    dry_run: bool = False
+    send_if_empty: bool = False
+
+
+class NewsWatcherRequest(BaseModel):
+    """Payload untuk endpoint cron news-watcher (ping setiap 15 menit)."""
+
+    already_sent_keys: list[str] = Field(default_factory=list)
+    dry_run: bool = False
 
 
 # ==============================================================================
@@ -609,12 +639,12 @@ def api_health(check_schedule: bool = Query(default=True)) -> dict[str, Any]:
             thin_detected = False
             thin_alert = None
 
-    tg_configured = bool(
-        settings.telegram_enabled
-        and settings.telegram_bot_token
-        and settings.telegram_chat_id
+    tg_token_ok = bool(
+        settings.telegram_bot_token
         and "REPLACE_WITH_YOUR_BOTFATHER_TOKEN" not in settings.telegram_bot_token
     )
+    tg_chat_ok = bool(settings.telegram_chat_id)
+    tg_configured = bool(settings.telegram_enabled and tg_token_ok and tg_chat_ok)
 
     return {
         "status": "ok",
@@ -624,9 +654,19 @@ def api_health(check_schedule: bool = Query(default=True)) -> dict[str, Any]:
         "server_time_wib": format_wib(ts),
         "server_time_et": format_et(ts),
         "is_vercel": settings.is_vercel,
+        "web_app_url": settings.web_app_url,
         "calendar_provider": settings.calendar_provider.value,
         "pin_required": bool(settings.app_access_pin),
+        "cron_configured": bool(settings.cron_secret),
+        "telegram_enabled": settings.telegram_enabled,
         "telegram_configured": tg_configured,
+        "telegram_env_status": {
+            "TELEGRAM_BOT_TOKEN": tg_token_ok,
+            "TELEGRAM_CHAT_ID": tg_chat_ok,
+            "TELEGRAM_ENABLED": settings.telegram_enabled,
+            "APP_ACCESS_PIN": bool(settings.app_access_pin),
+            "CRON_SECRET": bool(settings.cron_secret),
+        },
         "default_regime": settings.market_regime.value,
         "default_multiplier": serialize_decimal(settings.macro_multiplier, places=2),
         "thin_liquidity_detected": thin_detected,
@@ -1104,6 +1144,536 @@ def api_journal_export_csv(payload: JournalExportRequest) -> Response:
             "Cache-Control": "no-store",
         },
     )
+
+
+# ==============================================================================
+# Helper Keamanan & Deduplikasi Cron (Stateless-Safe + Fallback /tmp)
+# ==============================================================================
+def _verify_cron_secret(
+    settings: AppSettings,
+    x_cron_secret: Optional[str],
+    authorization: Optional[str],
+) -> None:
+    """Validasi constant-time CRON_SECRET via header X-Cron-Secret atau Bearer token."""
+    if not settings.cron_secret:
+        raise HTTPException(
+            status_code=503,
+            detail=(
+                "CRON_SECRET belum dikonfigurasi pada server. "
+                "Tambahkan CRON_SECRET di Environment Variables Vercel / .env terlebih dahulu."
+            ),
+        )
+
+    provided = (x_cron_secret or "").strip()
+    if not provided and authorization:
+        auth_parts = authorization.strip().split(" ", 1)
+        if len(auth_parts) == 2 and auth_parts[0].lower() == "bearer":
+            provided = auth_parts[1].strip()
+
+    if not provided or not hmac.compare_digest(provided, settings.cron_secret):
+        raise HTTPException(
+            status_code=401,
+            detail="Autentikasi cron ditolak: header X-Cron-Secret atau Bearer token tidak valid.",
+        )
+
+
+def _cron_state_path(settings: AppSettings) -> Path:
+    return settings.state_dir / "cron_sent_keys.json"
+
+
+def _load_cron_sent_keys(settings: AppSettings) -> list[str]:
+    raw = safe_read_json(_cron_state_path(settings), default=[])
+    if isinstance(raw, list):
+        return [str(item) for item in raw if isinstance(item, str)]
+    if isinstance(raw, dict) and isinstance(raw.get("keys"), list):
+        return [str(item) for item in raw["keys"] if isinstance(item, str)]
+    return []
+
+
+def _save_cron_sent_keys(settings: AppSettings, keys: Sequence[str]) -> None:
+    deduped: list[str] = list(dict.fromkeys(keys))[-CRON_MAX_SAVED_KEYS:]
+    with suppress(OSError):
+        atomic_write_json(
+            _cron_state_path(settings),
+            {"updated_at_utc": now_utc().isoformat(), "keys": deduped},
+        )
+
+
+def _compute_bundle_threshold_map(
+    bundle_key: str,
+    bundle_events: Sequence[CalendarEvent],
+    regime: MarketRegime,
+) -> Optional[TriggerThresholdMap]:
+    """Hitung TriggerThresholdMap bila forecast indikator jangkar tersedia pada jadwal."""
+    if bundle_key not in RELEASE_BUNDLES:
+        return None
+    bundle = RELEASE_BUNDLES[bundle_key]
+    forecasts: dict[str, Optional[Decimal]] = {
+        evt.indicator_key: evt.forecast
+        for evt in bundle_events
+        if evt.indicator_key is not None and evt.indicator_key in bundle.weights
+    }
+    if forecasts.get(bundle.primary_revision_indicator) is None:
+        return None
+    try:
+        return calculate_trigger_thresholds(
+            bundle,
+            forecasts,
+            regime=regime,
+            multiplier=Decimal("1.0"),
+        )
+    except ScoringValidationError:
+        return None
+
+
+def _build_bundle_readings_from_events(
+    bundle_key: str,
+    bundle_events: Sequence[CalendarEvent],
+) -> dict[str, IndicatorReading]:
+    """Ubah daftar CalendarEvent satu paket menjadi dict IndicatorReading untuk scoring."""
+    bundle = RELEASE_BUNDLES[bundle_key]
+    readings: dict[str, IndicatorReading] = {}
+    for evt in bundle_events:
+        if evt.indicator_key is None or evt.indicator_key not in bundle.weights:
+            continue
+        if evt.actual is not None and evt.forecast is not None:
+            effective_rev = (
+                evt.revised_previous if evt.revised_previous is not None else evt.previous
+            )
+            readings[evt.indicator_key] = IndicatorReading(
+                indicator_key=evt.indicator_key,
+                actual=evt.actual,
+                forecast=evt.forecast,
+                old_previous=evt.previous,
+                revised_previous=effective_rev,
+            )
+    return readings
+
+
+_HARI_ID: dict[int, str] = {
+    0: "Senin",
+    1: "Selasa",
+    2: "Rabu",
+    3: "Kamis",
+    4: "Jumat",
+    5: "Sabtu",
+    6: "Minggu",
+}
+_BULAN_ID_FULL: dict[int, str] = {
+    1: "Januari",
+    2: "Februari",
+    3: "Maret",
+    4: "April",
+    5: "Mei",
+    6: "Juni",
+    7: "Juli",
+    8: "Agustus",
+    9: "September",
+    10: "Oktober",
+    11: "November",
+    12: "Desember",
+}
+
+
+def _format_indonesian_date(dt_utc: datetime) -> str:
+    dt_wib = to_wib(dt_utc)
+    return f"{_HARI_ID[dt_wib.weekday()]}, {dt_wib.day:02d} {_BULAN_ID_FULL[dt_wib.month]} {dt_wib.year}"
+
+
+# ==============================================================================
+# Endpoint Cron Otomatis (Dipanggil oleh GitHub Actions — Tanpa Sub-Daily Vercel Cron)
+# ==============================================================================
+@app.post("/api/cron/morning-briefing")
+def api_cron_morning_briefing(
+    payload: Optional[MorningBriefingRequest] = None,
+    x_cron_secret: Optional[str] = Header(default=None, alias="X-Cron-Secret"),
+    authorization: Optional[str] = Header(default=None, alias="Authorization"),
+) -> dict[str, Any]:
+    """Kirim Morning Briefing harian (07:00 WIB Sen–Jum) ke Telegram."""
+    settings = _get_settings()
+    _verify_cron_secret(settings, x_cron_secret, authorization)
+
+    req = payload if payload is not None else MorningBriefingRequest()
+    current_utc = now_utc()
+    today_wib = to_wib(current_utc).date()
+
+    schedule = fetch_enriched_schedule(
+        settings,
+        force_refresh=True,
+        reference_utc=current_utc,
+    )
+    radar = fetch_non_usd_radar(
+        settings,
+        include_medium=False,
+        currency="ALL",
+        force_refresh=False,
+        reference_utc=current_utc,
+    )
+
+    today_usd = [
+        evt
+        for evt in schedule.events
+        if evt.category in (EventCategory.NUMERIC_BUNDLE, EventCategory.QUALITATIVE_HIGH)
+        and to_wib(evt.timestamp_utc).date() == today_wib
+    ]
+    today_radar = [
+        evt
+        for evt in radar.events
+        if evt.impact_label_id == "TINGGI" and to_wib(evt.timestamp_utc).date() == today_wib
+    ]
+    today_holidays = [
+        h
+        for h in schedule.bank_holidays
+        if to_wib(h.timestamp_utc).date() == today_wib
+    ]
+    holiday_labels = [f"{h.country} ({h.title})" for h in today_holidays]
+
+    has_anything = bool(
+        today_usd or today_radar or today_holidays or schedule.thin_liquidity_detected
+    )
+    if not req.send_if_empty and not has_anything:
+        return {
+            "ok": True,
+            "sent": False,
+            "dry_run": req.dry_run,
+            "skipped": True,
+            "reason": "Tidak ada berita Tier-1 USD, FOMC/Fed, Radar Non-USD tinggi, maupun libur bank hari ini.",
+            "event_count": 0,
+            "usd_event_count": 0,
+            "radar_event_count": 0,
+            "holiday_count": 0,
+            "thin_liquidity_detected": False,
+            "checked_at_wib": format_wib(current_utc),
+            "preview": "",
+        }
+
+    recommended_regime = (
+        MarketRegime.THIN_LIQUIDITY if schedule.thin_liquidity_detected else MarketRegime.NORMAL
+    )
+
+    # Kumpulkan paket [SERENTAK] & peta ambang pra-rilis untuk paket numerik hari ini
+    concurrent_bundle_keys: list[str] = []
+    bundle_events_map: dict[str, list[CalendarEvent]] = {}
+    for group in schedule.groups:
+        if group.is_concurrent_high_impact:
+            for bk in group.distinct_bundles:
+                if bk not in concurrent_bundle_keys:
+                    concurrent_bundle_keys.append(bk)
+    for evt in today_usd:
+        if evt.category == EventCategory.NUMERIC_BUNDLE and evt.bundle_key:
+            bundle_events_map.setdefault(evt.bundle_key, []).append(evt)
+
+    threshold_maps: dict[str, TriggerThresholdMap] = {}
+    for bk, evts in bundle_events_map.items():
+        tmap = _compute_bundle_threshold_map(bk, evts, recommended_regime)
+        if tmap is not None:
+            threshold_maps[bk] = tmap
+
+    html_msg = format_morning_briefing_html(
+        today_usd,
+        today_radar,
+        date_wib_label=_format_indonesian_date(current_utc),
+        thin_liquidity_detected=schedule.thin_liquidity_detected,
+        thin_liquidity_alert=schedule.thin_liquidity_alert,
+        holiday_labels=holiday_labels,
+        concurrent_bundle_keys=concurrent_bundle_keys,
+        threshold_map_by_bundle=threshold_maps,
+        web_app_url=settings.web_app_url,
+        dry_run=req.dry_run,
+    )
+
+    tg_res = TelegramNotifier.from_settings(settings).send_html_message(
+        html_msg, dry_run=req.dry_run
+    )
+    safe_err = (
+        sanitize_secrets(tg_res.error, settings.secret_values()) if tg_res.error else None
+    )
+
+    return {
+        "ok": tg_res.sent or tg_res.dry_run,
+        "sent": tg_res.sent,
+        "dry_run": tg_res.dry_run,
+        "skipped": False,
+        "event_count": len(today_usd) + len(today_radar),
+        "usd_event_count": len(today_usd),
+        "radar_event_count": len(today_radar),
+        "holiday_count": len(today_holidays),
+        "thin_liquidity_detected": schedule.thin_liquidity_detected,
+        "recommended_regime": recommended_regime.value,
+        "checked_at_wib": format_wib(current_utc),
+        "error": safe_err,
+        "preview": tg_res.message_preview,
+    }
+
+
+@app.post("/api/cron/news-watcher")
+def api_cron_news_watcher(
+    payload: Optional[NewsWatcherRequest] = None,
+    x_cron_secret: Optional[str] = Header(default=None, alias="X-Cron-Secret"),
+    authorization: Optional[str] = Header(default=None, alias="Authorization"),
+) -> dict[str, Any]:
+    """Pengawas otomatis setiap 15 menit: Pengingat T-30m & Auto-Scoring T+0 pasca-rilis."""
+    settings = _get_settings()
+    _verify_cron_secret(settings, x_cron_secret, authorization)
+
+    req = payload if payload is not None else NewsWatcherRequest()
+    current_utc = now_utc()
+
+    # Langkah 1: Baca jadwal dari cache, lalu force-refresh (guard >= 60s) jika ada event dekat (-15m..+35m)
+    schedule = fetch_enriched_schedule(
+        settings,
+        force_refresh=False,
+        reference_utc=current_utc,
+    )
+    has_active_window_event = any(
+        evt.category in (EventCategory.NUMERIC_BUNDLE, EventCategory.QUALITATIVE_HIGH)
+        and CRON_POST_MIN_SECONDS
+        <= (evt.timestamp_utc - current_utc).total_seconds()
+        <= CRON_PRE_MAX_SECONDS
+        for evt in schedule.events
+    )
+    if has_active_window_event:
+        cache_age_s = (
+            (current_utc - schedule.fetched_at_utc).total_seconds()
+            if schedule.fetched_at_utc is not None
+            else CRON_FORCE_REFRESH_COOLDOWN_SECONDS + 1
+        )
+        if cache_age_s >= CRON_FORCE_REFRESH_COOLDOWN_SECONDS:
+            schedule = fetch_enriched_schedule(
+                settings,
+                force_refresh=True,
+                reference_utc=current_utc,
+            )
+
+    local_saved_keys = _load_cron_sent_keys(settings)
+    sent_set: set[str] = set(req.already_sent_keys) | set(local_saved_keys)
+    newly_sent_keys: list[str] = []
+    alerts_sent: list[dict[str, Any]] = []
+    errors_list: list[str] = []
+
+    recommended_regime = (
+        MarketRegime.THIN_LIQUIDITY if schedule.thin_liquidity_detected else MarketRegime.NORMAL
+    )
+
+    for group in schedule.groups:
+        delta_s = (group.timestamp_utc - current_utc).total_seconds()
+
+        # ------------------------------------------------------------------
+        # 1. Jendela Pengingat Pra-Rilis (5 <= menit <= 35)
+        # ------------------------------------------------------------------
+        if CRON_PRE_MIN_SECONDS <= delta_s <= CRON_PRE_MAX_SECONDS:
+            minutes_until = max(1, int(round(delta_s / 60)))
+
+            # Kelompokkan event numerik per bundle dalam slot agar tidak spam 4 pesan untuk CPI
+            numeric_by_bundle: dict[str, list[CalendarEvent]] = {}
+            qualitative_events: list[CalendarEvent] = []
+            for evt in group.events:
+                if evt.category == EventCategory.NUMERIC_BUNDLE and evt.bundle_key:
+                    numeric_by_bundle.setdefault(evt.bundle_key, []).append(evt)
+                elif evt.category == EventCategory.QUALITATIVE_HIGH:
+                    qualitative_events.append(evt)
+
+            for b_key, b_evts in numeric_by_bundle.items():
+                bundle_spec = RELEASE_BUNDLES.get(b_key)
+                if bundle_spec is None:
+                    continue
+                if any(f"pre:{e.event_id}" in sent_set for e in b_evts):
+                    continue
+                rep_evt = next(
+                    (
+                        e
+                        for e in b_evts
+                        if e.indicator_key == bundle_spec.primary_revision_indicator
+                    ),
+                    b_evts[0],
+                )
+                pre_key = f"pre:{rep_evt.event_id}"
+                tmap = _compute_bundle_threshold_map(b_key, b_evts, recommended_regime)
+                html_msg = format_pre_release_alert_html(
+                    rep_evt.title,
+                    category=EventCategory.NUMERIC_BUNDLE,
+                    timestamp_wib=rep_evt.timestamp_wib,
+                    timestamp_et=rep_evt.timestamp_et,
+                    minutes_until=minutes_until,
+                    recommended_regime=recommended_regime,
+                    forecast_raw=rep_evt.forecast_raw or "-",
+                    previous_raw=rep_evt.previous_raw or "-",
+                    bundle_name=bundle_spec.display_name,
+                    threshold_map=tmap,
+                    is_concurrent=group.is_concurrent_high_impact,
+                    web_app_url=settings.web_app_url,
+                    dry_run=req.dry_run,
+                )
+                tg_res = TelegramNotifier.from_settings(settings).send_html_message(
+                    html_msg, dry_run=req.dry_run
+                )
+                if tg_res.sent or tg_res.dry_run:
+                    sent_set.add(pre_key)
+                    newly_sent_keys.append(pre_key)
+                    alerts_sent.append(
+                        {
+                            "type": "pre_release_numeric",
+                            "key": pre_key,
+                            "bundle_key": b_key,
+                            "title": bundle_spec.display_name,
+                            "sent": tg_res.sent,
+                            "dry_run": tg_res.dry_run,
+                            "preview": tg_res.message_preview,
+                        }
+                    )
+                elif tg_res.error:
+                    errors_list.append(
+                        sanitize_secrets(tg_res.error, settings.secret_values())
+                    )
+
+            for q_evt in qualitative_events:
+                pre_key = f"pre:{q_evt.event_id}"
+                if pre_key in sent_set:
+                    continue
+                html_msg = format_pre_release_alert_html(
+                    q_evt.title,
+                    category=EventCategory.QUALITATIVE_HIGH,
+                    timestamp_wib=q_evt.timestamp_wib,
+                    timestamp_et=q_evt.timestamp_et,
+                    minutes_until=minutes_until,
+                    recommended_regime=recommended_regime,
+                    is_concurrent=group.is_concurrent_high_impact,
+                    web_app_url=settings.web_app_url,
+                    dry_run=req.dry_run,
+                )
+                tg_res = TelegramNotifier.from_settings(settings).send_html_message(
+                    html_msg, dry_run=req.dry_run
+                )
+                if tg_res.sent or tg_res.dry_run:
+                    sent_set.add(pre_key)
+                    newly_sent_keys.append(pre_key)
+                    alerts_sent.append(
+                        {
+                            "type": "pre_release_qualitative",
+                            "key": pre_key,
+                            "bundle_key": "FOMC_FED",
+                            "title": q_evt.title,
+                            "sent": tg_res.sent,
+                            "dry_run": tg_res.dry_run,
+                            "preview": tg_res.message_preview,
+                        }
+                    )
+                elif tg_res.error:
+                    errors_list.append(
+                        sanitize_secrets(tg_res.error, settings.secret_values())
+                    )
+
+        # ------------------------------------------------------------------
+        # 2. Jendela Auto-Scoring Pasca-Rilis (-15 <= menit <= 0)
+        # ------------------------------------------------------------------
+        elif CRON_POST_MIN_SECONDS <= delta_s <= CRON_POST_MAX_SECONDS:
+            ts_tag = group.timestamp_utc.strftime("%Y-%m-%dT%H:%M:%SZ")
+            numeric_by_bundle: dict[str, list[CalendarEvent]] = {}
+            for evt in group.events:
+                if (
+                    evt.category == EventCategory.NUMERIC_BUNDLE
+                    and evt.bundle_key
+                    and evt.bundle_key in RELEASE_BUNDLES
+                ):
+                    numeric_by_bundle.setdefault(evt.bundle_key, []).append(evt)
+
+            ready_bundles: list[tuple[str, str, ScoringResult]] = []
+            for b_key, b_evts in numeric_by_bundle.items():
+                post_key = f"post:{b_key}:{ts_tag}"
+                if post_key in sent_set:
+                    continue
+                readings = _build_bundle_readings_from_events(b_key, b_evts)
+                if not readings:
+                    continue
+                try:
+                    scored = evaluate_release(
+                        b_key,
+                        readings,
+                        market_regime=recommended_regime,
+                        macro_multiplier=Decimal("1.0"),
+                        run_mode=RunMode.AUTO_POLL,
+                        timestamp_utc=group.timestamp_utc,
+                    )
+                except ScoringValidationError as exc:
+                    errors_list.append(sanitize_secrets(str(exc), settings.secret_values()))
+                    continue
+                ready_bundles.append((b_key, post_key, scored))
+
+            if len(ready_bundles) == 1:
+                b_key, post_key, scored = ready_bundles[0]
+                html_msg = format_post_release_signal_html(
+                    scored,
+                    web_app_url=settings.web_app_url,
+                    dry_run=req.dry_run,
+                )
+                tg_res = TelegramNotifier.from_settings(settings).send_html_message(
+                    html_msg, dry_run=req.dry_run
+                )
+                if tg_res.sent or tg_res.dry_run:
+                    sent_set.add(post_key)
+                    newly_sent_keys.append(post_key)
+                    alerts_sent.append(
+                        {
+                            "type": "post_release_single",
+                            "key": post_key,
+                            "bundle_key": b_key,
+                            "final_composite": serialize_decimal(scored.final_composite, places=4),
+                            "signal_bias": scored.signal_bias.value,
+                            "sent": tg_res.sent,
+                            "dry_run": tg_res.dry_run,
+                            "preview": tg_res.message_preview,
+                        }
+                    )
+                elif tg_res.error:
+                    errors_list.append(
+                        sanitize_secrets(tg_res.error, settings.secret_values())
+                    )
+            elif len(ready_bundles) >= 2:
+                cross_eval = evaluate_simultaneous_bundles(
+                    [item[2] for item in ready_bundles]
+                )
+                html_msg = format_post_release_cross_bundle_html(
+                    cross_eval,
+                    web_app_url=settings.web_app_url,
+                    dry_run=req.dry_run,
+                )
+                tg_res = TelegramNotifier.from_settings(settings).send_html_message(
+                    html_msg, dry_run=req.dry_run
+                )
+                if tg_res.sent or tg_res.dry_run:
+                    combined_keys = [item[1] for item in ready_bundles]
+                    for pk in combined_keys:
+                        sent_set.add(pk)
+                        newly_sent_keys.append(pk)
+                    alerts_sent.append(
+                        {
+                            "type": "post_release_simultaneous",
+                            "keys": combined_keys,
+                            "bundle_keys": [item[0] for item in ready_bundles],
+                            "cross_status": cross_eval.status.value,
+                            "has_cross_conflict": cross_eval.has_cross_conflict,
+                            "sent": tg_res.sent,
+                            "dry_run": tg_res.dry_run,
+                            "preview": tg_res.message_preview,
+                        }
+                    )
+                elif tg_res.error:
+                    errors_list.append(
+                        sanitize_secrets(tg_res.error, settings.secret_values())
+                    )
+
+    if newly_sent_keys and not req.dry_run:
+        _save_cron_sent_keys(settings, [*local_saved_keys, *newly_sent_keys])
+
+    return {
+        "ok": True,
+        "dry_run": req.dry_run,
+        "checked_at_wib": format_wib(current_utc),
+        "recommended_regime": recommended_regime.value,
+        "newly_sent_keys": newly_sent_keys,
+        "alerts_sent": alerts_sent,
+        "errors": errors_list,
+    }
 
 
 # Sajikan frontend statis dari public/ saat dijalankan lokal via `uvicorn api.index:app`

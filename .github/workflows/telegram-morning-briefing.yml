@@ -1,0 +1,75 @@
+name: Telegram Morning Briefing (07:00 WIB)
+
+on:
+  schedule:
+    # 00:00 UTC = 07:00 WIB (Senin–Jumat)
+    - cron: '0 0 * * 1-5'
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: 'Mode latihan (tidak mengirim ke Telegram)'
+        required: false
+        type: boolean
+        default: false
+      send_if_empty:
+        description: 'Tetap kirim meski tidak ada berita berdampak tinggi hari ini'
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: telegram-morning-briefing
+  cancel-in-progress: false
+
+jobs:
+  send-morning-briefing:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Kirim Morning Briefing ke Telegram via Vercel API
+        env:
+          VERCEL_APP_URL: ${{ secrets.VERCEL_APP_URL }}
+          CRON_SECRET: ${{ secrets.CRON_SECRET }}
+          DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run || false }}
+          SEND_IF_EMPTY: ${{ github.event_name == 'workflow_dispatch' && inputs.send_if_empty || false }}
+        run: |
+          set -euo pipefail
+          if [ -z "${VERCEL_APP_URL:-}" ]; then
+            echo "::error::Secret VERCEL_APP_URL belum diatur di GitHub Repository Secrets."
+            exit 1
+          fi
+          if [ -z "${CRON_SECRET:-}" ]; then
+            echo "::error::Secret CRON_SECRET belum diatur di GitHub Repository Secrets."
+            exit 1
+          fi
+
+          BASE_URL="${VERCEL_APP_URL%/}"
+          PAYLOAD="$(python3 -c 'import json, os; print(json.dumps({"dry_run": os.environ["DRY_RUN"].lower()=="true", "send_if_empty": os.environ["SEND_IF_EMPTY"].lower()=="true"}))')"
+          RESP_FILE="$(mktemp)"
+
+          HTTP_CODE="$(curl -sS -o "$RESP_FILE" -w "%{http_code}" \
+            -X POST "${BASE_URL}/api/cron/morning-briefing" \
+            -H "Content-Type: application/json" \
+            -H "X-Cron-Secret: ${CRON_SECRET}" \
+            --max-time 30 \
+            -d "$PAYLOAD")"
+
+          echo "HTTP Status: ${HTTP_CODE}"
+          python3 - "$RESP_FILE" <<'PY'
+          import json, sys
+          raw = open(sys.argv[1], "r", encoding="utf-8", errors="replace").read()
+          try:
+              data = json.loads(raw)
+              summary = {k: v for k, v in data.items() if k != "preview"}
+              print(json.dumps(summary, ensure_ascii=False, indent=2))
+          except Exception:
+              print(raw[:500])
+          PY
+
+          if [ "$HTTP_CODE" -ge 400 ]; then
+            echo "::error::Endpoint /api/cron/morning-briefing gagal (HTTP ${HTTP_CODE})."
+            exit 1
+          fi

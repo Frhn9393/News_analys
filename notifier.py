@@ -5,7 +5,7 @@ from __future__ import annotations
 import html
 import sys
 import time
-from typing import Optional, Sequence
+from typing import Mapping, Optional, Sequence
 
 import requests
 
@@ -26,14 +26,20 @@ except ImportError:  # pragma: no cover - fallback ringan pada serverless tanpa 
     Table = None  # type: ignore[assignment,misc]
     Text = None  # type: ignore[assignment,misc]
 
-from config import INDICATORS, PRE_EXECUTION_CHECKLIST
+from config import BUNDLE_SHORT_LABELS, INDICATORS, PRE_EXECUTION_CHECKLIST
 from models import (
     AppSettings,
+    CalendarEvent,
     CrossBundleEvaluation,
     CrossBundleStatus,
+    EventCategory,
+    MarketRegime,
+    NonUsdRadarEvent,
     ScoringResult,
     SignalBias,
     TelegramDispatchResult,
+    TriggerThresholdMap,
+    UnitType,
 )
 from utils import (
     format_et,
@@ -48,6 +54,38 @@ from utils import (
 TELEGRAM_TIMEOUT: tuple[float, float] = (2.0, 4.0)  # (connect_s, read_s)
 TELEGRAM_RETRY_BACKOFF_S: float = 0.5
 TELEGRAM_MAX_ATTEMPTS: int = 2  # 1 percobaan awal + 1 retry saat gangguan jaringan sementara
+TELEGRAM_MAX_HTML_CHARS: int = 4000
+DEFAULT_WEB_APP_URL: str = "https://news-analys.vercel.app"
+POST_15M_CONFLICT_GUIDANCE: str = (
+    "Panduan Pasca-15 Menit: Jika setelah 15 menit seluruh 4 checklist "
+    "(DXY, US10Y, Spread, Candle M5) searah dengan Skor Akhir, pertimbangkan "
+    "entry pullback FVG dengan risiko 50%."
+)
+
+
+def _safe_web_app_link(url: str) -> str:
+    """Bangun tautan HTML aman ke dashboard web (hanya mengizinkan http/https)."""
+    cleaned = (url or DEFAULT_WEB_APP_URL).strip().rstrip("/")
+    if not cleaned.startswith(("https://", "http://")):
+        cleaned = DEFAULT_WEB_APP_URL
+    return f'<a href="{html.escape(cleaned, quote=True)}">Buka Workstation XAUUSD</a>'
+
+
+def _format_compact_threshold_val(value: object, unit: UnitType) -> str:
+    """Format Decimal ambang pemicu secara ringkas untuk tampilan mobile Telegram."""
+    from decimal import Decimal
+
+    dec = value if isinstance(value, Decimal) else Decimal(str(value))
+    places = 1 if unit == UnitType.THOUSANDS else 2
+    return format_indicator_value(quantize_decimal(dec, places=places), unit)
+
+
+def _compact_time_hm(ts_str: str) -> str:
+    """Ambil bagian HH:MM (+ zona) dari string 'YYYY-MM-DD HH:MM:SS WIB/EST'."""
+    parts = ts_str.split()
+    if len(parts) >= 3 and ":" in parts[1]:
+        return f"{parts[1][:5]} {parts[2]}"
+    return ts_str
 
 
 def _signal_style(signal_bias: SignalBias) -> tuple[str, str]:
@@ -371,6 +409,10 @@ def build_cross_bundle_telegram_html(
         for warn in evaluation.warnings:
             lines.append(f"! {esc(warn)}")
 
+    if evaluation.status == CrossBundleStatus.CROSS_CONFLICT:
+        lines.append("")
+        lines.append(f"<i>{esc(POST_15M_CONFLICT_GUIDANCE)}</i>")
+
     lines.append("")
     lines.append("<b>Checklist Pra-Eksekusi:</b>")
     for item in PRE_EXECUTION_CHECKLIST:
@@ -436,12 +478,261 @@ def build_telegram_html(result: ScoringResult, *, dry_run: bool = False) -> str:
         for alert in all_alerts:
             lines.append(f"! {esc(alert)}")
 
+    if result.signal_bias == SignalBias.CONFLICT:
+        lines.append("")
+        lines.append(f"<i>{esc(POST_15M_CONFLICT_GUIDANCE)}</i>")
+
     lines.append("")
     lines.append("<b>Checklist Pra-Eksekusi:</b>")
     for item in PRE_EXECUTION_CHECKLIST:
         lines.append(f"<code>{esc(item)}</code>")
 
     return "\n".join(lines)
+
+
+def _truncate_telegram_lines(lines: Sequence[str], footer: str) -> str:
+    """Gabungkan baris HTML Telegram secara aman di bawah batas 4096 karakter."""
+    reserved = len(footer) + 80
+    budget = max(500, TELEGRAM_MAX_HTML_CHARS - reserved)
+    kept: list[str] = []
+    used = 0
+    truncated = False
+    for line in lines:
+        cost = len(line) + 1
+        if used + cost > budget:
+            truncated = True
+            break
+        kept.append(line)
+        used += cost
+    if truncated:
+        kept.append("<i>... (sebagian item dipotong agar muat batas Telegram)</i>")
+    kept.append("")
+    kept.append(footer)
+    return "\n".join(kept)
+
+
+def format_morning_briefing_html(
+    usd_events: Sequence[CalendarEvent],
+    radar_events: Sequence[NonUsdRadarEvent],
+    *,
+    date_wib_label: str,
+    thin_liquidity_detected: bool = False,
+    thin_liquidity_alert: Optional[str] = None,
+    holiday_labels: Sequence[str] = (),
+    concurrent_bundle_keys: Sequence[str] = (),
+    threshold_map_by_bundle: Optional[Mapping[str, TriggerThresholdMap]] = None,
+    web_app_url: str = DEFAULT_WEB_APP_URL,
+    dry_run: bool = False,
+) -> str:
+    """Susun Morning Briefing harian (07:00 WIB) dalam format HTML Telegram Bahasa Indonesia."""
+    esc = html.escape
+    dry_prefix = "[LATIHAN] " if dry_run else ""
+    thresholds = threshold_map_by_bundle or {}
+    concurrent_set = set(concurrent_bundle_keys)
+
+    lines: list[str] = [
+        f"<b>{esc(dry_prefix)}[BRIEFING PAGI XAUUSD] {esc(date_wib_label)}</b>",
+        "<i>Ringkasan jadwal berita berdampak tinggi hari ini (WIB &amp; ET).</i>",
+    ]
+
+    if thin_liquidity_detected and thin_liquidity_alert:
+        lines.extend(
+            [
+                "",
+                "<b>! PERINGATAN LIKUIDITAS TIPIS (THIN_LIQUIDITY)</b>",
+                f"<i>{esc(thin_liquidity_alert)}</i>",
+            ]
+        )
+    elif holiday_labels:
+        lines.extend(
+            [
+                "",
+                f"<b>Libur Bank Terpantau:</b> {esc(', '.join(holiday_labels))}",
+            ]
+        )
+
+    lines.append("")
+    lines.append("<b>1. Agenda USD Tier-1 &amp; Kualitatif (FOMC/Fed):</b>")
+    if not usd_events:
+        lines.append("- <i>Tidak ada rilis USD Tier-1 / FOMC hari ini.</i>")
+    else:
+        shown_threshold_bundles: set[str] = set()
+        for evt in usd_events:
+            wib_short = _compact_time_hm(evt.timestamp_wib)
+            et_short = _compact_time_hm(evt.timestamp_et)
+            serentak_tag = (
+                " <b>[SERENTAK]</b>"
+                if (evt.bundle_key and evt.bundle_key in concurrent_set)
+                else ""
+            )
+            short_pkg = BUNDLE_SHORT_LABELS.get(evt.bundle_key or "", "-")
+            if evt.category == EventCategory.QUALITATIVE_HIGH:
+                lines.append(
+                    f"- <code>{esc(wib_short)}</code> ({esc(et_short)}) — "
+                    f"<b>{esc(evt.title)}</b> [KUALITATIF/{esc(short_pkg)}]{serentak_tag}"
+                )
+            else:
+                fcst_disp = evt.forecast_raw or "-"
+                prev_disp = evt.previous_raw or "-"
+                lines.append(
+                    f"- <code>{esc(wib_short)}</code> ({esc(et_short)}) — "
+                    f"<b>{esc(evt.title)}</b> [{esc(short_pkg)}]{serentak_tag} "
+                    f"| Fcst <code>{esc(fcst_disp)}</code> / Prev <code>{esc(prev_disp)}</code>"
+                )
+                if (
+                    evt.bundle_key
+                    and evt.bundle_key in thresholds
+                    and evt.bundle_key not in shown_threshold_bundles
+                ):
+                    tmap = thresholds[evt.bundle_key]
+                    buy_d = _format_compact_threshold_val(tmap.buy_trigger_actual, tmap.anchor_unit)
+                    sell_d = _format_compact_threshold_val(tmap.sell_trigger_actual, tmap.anchor_unit)
+                    lines.append(
+                        f"  <i>Ambang {esc(tmap.anchor_display_name)}:</i> "
+                        f"<code>BUY {esc(tmap.buy_operator)} {esc(buy_d)}</code> | "
+                        f"<code>SELL {esc(tmap.sell_operator)} {esc(sell_d)}</code>"
+                    )
+                    shown_threshold_bundles.add(evt.bundle_key)
+
+    lines.append("")
+    lines.append("<b>2. Radar Berita Non-USD (Dampak Tinggi):</b>")
+    if not radar_events:
+        lines.append("- <i>Tidak ada berita Non-USD berdampak tinggi hari ini.</i>")
+    else:
+        for r_evt in radar_events:
+            wib_short = _compact_time_hm(r_evt.timestamp_wib)
+            pairs_txt = ", ".join(r_evt.affected_pairs)
+            lines.append(
+                f"- <code>{esc(wib_short)}</code> <b>[{esc(r_evt.currency)}]</b> "
+                f"{esc(r_evt.title)} | Pair: <code>{esc(pairs_txt)}</code>\n"
+                f"  <i>Efek XAUUSD: {esc(r_evt.xauusd_indirect_effect)}</i>"
+            )
+
+    footer = f"Dashboard: {_safe_web_app_link(web_app_url)}"
+    return _truncate_telegram_lines(lines, footer)
+
+
+def format_pre_release_alert_html(
+    event_title: str,
+    *,
+    category: EventCategory,
+    timestamp_wib: str,
+    timestamp_et: str,
+    minutes_until: int,
+    recommended_regime: MarketRegime,
+    forecast_raw: str = "-",
+    previous_raw: str = "-",
+    bundle_name: Optional[str] = None,
+    threshold_map: Optional[TriggerThresholdMap] = None,
+    is_concurrent: bool = False,
+    web_app_url: str = DEFAULT_WEB_APP_URL,
+    dry_run: bool = False,
+) -> str:
+    """Susun pengingat pra-rilis T-30m (Numerik & Kualitatif FOMC/Fed) dalam HTML Telegram."""
+    esc = html.escape
+    dry_prefix = "[LATIHAN] " if dry_run else ""
+    serentak_suffix = " [SERENTAK]" if is_concurrent else ""
+    header_label = (
+        "[SIAGA FOMC/FED]"
+        if category == EventCategory.QUALITATIVE_HIGH
+        else "[SIAGA RILIS T-30M]"
+    )
+    countdown_txt = f"~{max(1, int(minutes_until))} menit lagi"
+    display_title = bundle_name if (bundle_name and category == EventCategory.NUMERIC_BUNDLE) else event_title
+
+    lines: list[str] = [
+        f"<b>{esc(dry_prefix + header_label)} {esc(display_title)}{esc(serentak_suffix)}</b>",
+        f"<b>Hitung Mundur:</b> <code>{esc(countdown_txt)}</code>",
+        f"<b>WIB:</b> <code>{esc(timestamp_wib)}</code>",
+        f"<b>ET:</b> <code>{esc(timestamp_et)}</code>",
+        f"<b>Regime Rekomendasi:</b> {esc(recommended_regime.label_id)}",
+    ]
+
+    if category == EventCategory.QUALITATIVE_HIGH:
+        lines.extend(
+            [
+                "",
+                "<b>Panduan Event-Risk Kualitatif (Tanpa Z-Score):</b>",
+                "- <b>Hawkish USD (Bearish XAUUSD):</b> Nada inflasi membandel, suku bunga ditahan lebih lama, atau menolak pemangkasan bunga cepat.",
+                "- <b>Dovish USD (Bullish XAUUSD):</b> Nada pelemahan tenaga kerja, inflasi melandai, atau membuka ruang pemangkasan suku bunga.",
+                "- <b>Protokol Anti-Whipsaw:</b> Tunggu 15 menit setelah rilis/pidato hingga arah DXY, US10Y, spread, dan candle M5 terkonfirmasi.",
+            ]
+        )
+    else:
+        lines.append(
+            f"<b>Konsensus:</b> Forecast <code>{esc(forecast_raw or '-')}</code> | "
+            f"Previous <code>{esc(previous_raw or '-')}</code>"
+        )
+        if threshold_map is not None:
+            buy_d = _format_compact_threshold_val(
+                threshold_map.buy_trigger_actual, threshold_map.anchor_unit
+            )
+            sell_d = _format_compact_threshold_val(
+                threshold_map.sell_trigger_actual, threshold_map.anchor_unit
+            )
+            s_buy_d = _format_compact_threshold_val(
+                threshold_map.strong_buy_trigger_actual, threshold_map.anchor_unit
+            )
+            s_sell_d = _format_compact_threshold_val(
+                threshold_map.strong_sell_trigger_actual, threshold_map.anchor_unit
+            )
+            low_n, high_n = (
+                (buy_d, sell_d) if threshold_map.anchor_polarity > 0 else (sell_d, buy_d)
+            )
+            lines.extend(
+                [
+                    "",
+                    f"<b>Peta Ambang Pra-Rilis ({esc(threshold_map.anchor_display_name)}):</b>",
+                    f"- <b>BUY XAUUSD:</b> <code>Aktual {esc(threshold_map.buy_operator)} {esc(buy_d)}</code> "
+                    f"(Kuat: <code>{esc(threshold_map.buy_operator)} {esc(s_buy_d)}</code>)",
+                    f"- <b>SKIP / NETRAL:</b> <code>{esc(low_n)} s/d {esc(high_n)}</code>",
+                    f"- <b>SELL XAUUSD:</b> <code>Aktual {esc(threshold_map.sell_operator)} {esc(sell_d)}</code> "
+                    f"(Kuat: <code>{esc(threshold_map.sell_operator)} {esc(s_sell_d)}</code>)",
+                ]
+            )
+            if threshold_map.footnote:
+                lines.append(f"<i>{esc(threshold_map.footnote)}</i>")
+
+    lines.extend(["", f"Dashboard: {_safe_web_app_link(web_app_url)}"])
+    return "\n".join(lines)
+
+
+def format_post_release_signal_html(
+    result: ScoringResult,
+    *,
+    web_app_url: str = DEFAULT_WEB_APP_URL,
+    dry_run: bool = False,
+    auto_label: bool = True,
+) -> str:
+    """Susun sinyal pasca-rilis otomatis (T+0) memakai mesin Decimal + panduan 15m."""
+    base_html = build_telegram_html(result, dry_run=dry_run)
+    prefix = "<b>[AUTO-SIGNAL PASCA-RILIS]</b>\n" if auto_label else ""
+    return f"{prefix}{base_html}\n\nDashboard: {_safe_web_app_link(web_app_url)}"
+
+
+def format_post_release_cross_bundle_html(
+    evaluation: CrossBundleEvaluation,
+    *,
+    web_app_url: str = DEFAULT_WEB_APP_URL,
+    dry_run: bool = False,
+) -> str:
+    """Susun sinyal pasca-rilis otomatis untuk 2+ paket [SERENTAK] + rincian komponen."""
+    esc = html.escape
+    header_html = build_cross_bundle_telegram_html(evaluation, dry_run=dry_run)
+    details: list[str] = ["", "<b>Detail Komponen Tiap Paket:</b>"]
+    for res in evaluation.results:
+        details.append(f"\n<b>{esc(res.bundle_name)}</b> ({esc(format_signed_decimal(res.final_composite))}):")
+        for comp in res.components:
+            if comp.is_active and comp.z_score is not None:
+                actual_s = format_indicator_value(comp.actual, comp.unit)
+                fcst_s = format_indicator_value(comp.forecast, comp.unit)
+                details.append(
+                    f"- {esc(comp.display_name)}: Akt <code>{esc(actual_s)}</code> "
+                    f"vs Fcst <code>{esc(fcst_s)}</code> | Z=<code>{esc(format_signed_decimal(comp.z_score))}</code>"
+                )
+    details.append(f"Dashboard: {_safe_web_app_link(web_app_url)}")
+    body = f"<b>[AUTO-SIGNAL SERENTAK PASCA-RILIS]</b>\n{header_html}"
+    return _truncate_telegram_lines([body, *details[:-1]], details[-1])
 
 
 class TelegramNotifier:
@@ -522,7 +813,10 @@ class TelegramNotifier:
                 status_code=None,
                 attempts=0,
                 message_preview=html_message,
-                error="TELEGRAM_BOT_TOKEN atau TELEGRAM_CHAT_ID belum diisi dengan benar di .env.",
+                error=(
+                    "TELEGRAM_BOT_TOKEN atau TELEGRAM_CHAT_ID belum diisi "
+                    "(cek .env lokal atau Environment Variables di Vercel)."
+                ),
             )
 
         url = f"https://api.telegram.org/bot{self._bot_token}/sendMessage"

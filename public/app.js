@@ -6,6 +6,9 @@
 
 const JOURNAL_STORAGE_KEY = "xauusd_calibration_journal_v1";
 const PRERELEASE_STORAGE_KEY = "xauusd_prerelease_pillars_v1";
+const AUTO_TELEGRAM_STORAGE_KEY = "xauusd_auto_telegram_v1";
+const POST_15M_CONFLICT_NOTE =
+  "Setelah 15 menit, jika 4/4 checklist (DXY, US10Y, Spread, Candle M5) searah dengan Skor Akhir, pertimbangkan entry pullback FVG dengan 50% risiko normal.";
 const THIRTY_DAYS_MS = 30 * 24 * 60 * 60 * 1000;
 
 const PILLAR_ICONS = {
@@ -35,6 +38,7 @@ const state = {
   prereleaseStore: {}, // { [pillarKey]: { [indKey]: { stance: 'hawkish'|'neutral'|'dovish'|'', note: '', manual: boolean } } }
   lastScorePayload: null,
   lastScoreResponse: null,
+  autoTelegramPref: false,
   journalRows: [],
   pendingTelegramMode: "score",
   thresholdTimer: null,
@@ -872,6 +876,11 @@ async function submitScore({ allowImplausible = false } = {}) {
     state.lastScoreResponse = data;
     renderScoringOutput(data);
     showToast("Sinyal XAUUSD dihitung dengan presisi Decimal.", "success", 2600);
+
+    // Kirim otomatis ke Telegram bila diaktifkan & bukan Mode Latihan (Dry-Run)
+    if (state.autoTelegramPref && !$("chk-dry-run").checked) {
+      requestTelegramSend("score");
+    }
   } catch (err) {
     if (err.status === 422 && err.payload?.detail?.code === "PLAUSIBILITY_CONFIRMATION_REQUIRED") {
       openPlausibilityModal(err.payload.detail.alerts || []);
@@ -922,12 +931,17 @@ function renderScoringOutput(data) {
     const warnsHtml = (data.cross_bundle.warnings || [])
       .map((w) => `<div class="inline-alert">! ${escapeHtml(w)}</div>`)
       .join("");
+    const crossGuidanceHtml =
+      data.cross_bundle.status_key === "CROSS_CONFLICT"
+        ? `<p class="conflict-guidance-note">${escapeHtml(POST_15M_CONFLICT_NOTE)}</p>`
+        : "";
     crossPanel.innerHTML = `
       <div class="signal-headline">STATUS LINTAS-PAKET [SERENTAK]: ${escapeHtml(data.cross_bundle.status)}</div>
       <p class="signal-subline">${escapeHtml(
         data.cross_bundle.conflict_summary || "Kedua paket serentak telah dievaluasi."
       )}</p>
       ${warnsHtml ? `<div class="inline-alerts">${warnsHtml}</div>` : ""}
+      ${crossGuidanceHtml}
     `;
   } else {
     crossPanel.hidden = true;
@@ -990,6 +1004,11 @@ function renderScoringOutput(data) {
               (SELL &gt;= +${escapeHtml(res.regime_bearish_threshold)} | BUY &lt;= -${escapeHtml(res.regime_bullish_threshold)})
               &bull; ${escapeHtml(res.timestamp_wib)}
             </p>
+            ${
+              res.signal_key === "CONFLICT"
+                ? `<p class="conflict-guidance-note">${escapeHtml(POST_15M_CONFLICT_NOTE)}</p>`
+                : ""
+            }
           </div>
 
           ${renderConfluenceHtml(res.confluence)}
@@ -1104,12 +1123,101 @@ async function dispatchTelegramNotification(mode, accessPin) {
       headers,
       body: JSON.stringify(body),
     });
-    if (res.sent) showToast(res.message || "Terkirim ke Telegram.", "success");
-    else if (res.dry_run) showToast(res.message, "warning");
-    else showToast(res.error || res.message || "Telegram tidak terkirim.", "error");
+    if (res.sent) {
+      showToast(
+        mode === "test"
+          ? "Berhasil! Pesan tes terkirim ke Telegram Anda."
+          : res.message || "Sinyal berhasil terkirim ke Telegram.",
+        "success"
+      );
+    } else if (res.dry_run) {
+      showToast(res.message, "warning");
+    } else {
+      const detail = res.error || res.message || "Telegram tidak terkirim.";
+      const isMissingEnv = /belum diisi|belum dikonfigurasi/i.test(detail);
+      const envHint = isMissingEnv
+        ? state.health?.is_vercel
+          ? " Tambahkan TELEGRAM_BOT_TOKEN & TELEGRAM_CHAT_ID di Vercel Project Settings lalu Redeploy."
+          : " Isi TELEGRAM_BOT_TOKEN & TELEGRAM_CHAT_ID di file .env lokal Anda."
+        : "";
+      showToast(`${detail}${envHint}`, "error", 6000);
+    }
   } catch (err) {
-    showToast(err.message, "error");
+    if (err.status === 401) {
+      showToast("PIN akses salah atau ditolak. Periksa APP_ACCESS_PIN Anda.", "error", 5200);
+    } else {
+      showToast(`Gagal mengirim ke Telegram: ${err.message}`, "error", 5200);
+    }
   }
+}
+
+function loadAutoTelegramPref() {
+  try {
+    state.autoTelegramPref = window.localStorage.getItem(AUTO_TELEGRAM_STORAGE_KEY) === "true";
+  } catch {
+    state.autoTelegramPref = false;
+  }
+  syncAutoTelegramToggleUi();
+}
+
+function syncAutoTelegramToggleUi() {
+  const chk = $("chk-auto-telegram");
+  const hint = $("auto-tg-hint");
+  const dryRun = $("chk-dry-run").checked;
+  if (!chk) return;
+  if (dryRun) {
+    chk.checked = false;
+    chk.disabled = true;
+    hint.textContent = "Dinonaktifkan sementara karena Mode Latihan (Dry-Run) aktif.";
+  } else {
+    chk.disabled = false;
+    chk.checked = Boolean(state.autoTelegramPref);
+    hint.textContent = state.autoTelegramPref
+      ? "Aktif: sinyal akan otomatis dikirim ke Telegram setiap kali dihitung."
+      : "Otomatis dinonaktifkan saat Mode Latihan (Dry-Run) aktif.";
+  }
+}
+
+function openTelegramStatusModal() {
+  const h = state.health;
+  const summaryEl = $("tg-status-summary");
+  const listEl = $("tg-env-status-list");
+  if (!h) {
+    summaryEl.textContent = "Status server belum tersedia. Muat ulang halaman.";
+    listEl.innerHTML = "";
+    $("dialog-telegram-status").showModal();
+    return;
+  }
+
+  const envMap = h.telegram_env_status || {};
+  const runtimeLabel = h.is_vercel ? "Vercel Production" : "Server Lokal";
+  summaryEl.textContent = h.telegram_configured
+    ? `Bot Telegram AKTIF di ${runtimeLabel}. Notifikasi manual & otomatis siap digunakan.`
+    : `Bot Telegram belum aktif di ${runtimeLabel}. Lengkapi Environment Variables di bawah lalu Redeploy.`;
+
+  const rows = [
+    ["TELEGRAM_BOT_TOKEN", Boolean(envMap.TELEGRAM_BOT_TOKEN), "Token dari @BotFather"],
+    ["TELEGRAM_CHAT_ID", Boolean(envMap.TELEGRAM_CHAT_ID), "Chat ID tujuan alert"],
+    ["TELEGRAM_ENABLED", Boolean(envMap.TELEGRAM_ENABLED), "Sakelar kirim notifikasi"],
+    ["APP_ACCESS_PIN", Boolean(envMap.APP_ACCESS_PIN), "Proteksi tombol Telegram Web"],
+    ["CRON_SECRET", Boolean(envMap.CRON_SECRET), "Otomasi GitHub Actions"],
+  ];
+
+  listEl.innerHTML = rows
+    .map(
+      ([name, ok, desc]) => `
+        <li class="env-status-item">
+          <div>
+            <div class="env-status-name">${escapeHtml(name)}</div>
+            <div class="comp-meta-sub">${escapeHtml(desc)}</div>
+          </div>
+          <span class="pill ${ok ? "pill-green" : "pill-amber"}">${ok ? "Terpasang" : "Belum Diset"}</span>
+        </li>
+      `
+    )
+    .join("");
+
+  $("dialog-telegram-status").showModal();
 }
 
 // ============================================================================
@@ -1663,6 +1771,25 @@ async function bootstrap() {
   initDialogClosedByFallback();
   loadPrereleaseStore();
   loadJournalFromStorage();
+  loadAutoTelegramPref();
+
+  // Event handler toggle Kirim Otomatis Telegram & sinkronisasi Dry-Run
+  $("chk-auto-telegram").addEventListener("change", (e) => {
+    state.autoTelegramPref = Boolean(e.target.checked);
+    try {
+      window.localStorage.setItem(AUTO_TELEGRAM_STORAGE_KEY, String(state.autoTelegramPref));
+    } catch {
+      // Abaikan kuota penuh
+    }
+    syncAutoTelegramToggleUi();
+  });
+  $("chk-dry-run").addEventListener("change", syncAutoTelegramToggleUi);
+
+  $("badge-telegram").addEventListener("click", openTelegramStatusModal);
+  $("btn-modal-test-tg").addEventListener("click", () => {
+    $("dialog-telegram-status").close("close");
+    requestTelegramSend("test");
+  });
 
   // Segmented mode switch
   document.querySelectorAll(".seg-btn").forEach((btn) => {
@@ -1786,6 +1913,9 @@ async function bootstrap() {
     tgBadge.innerHTML = `<span class="dot ${health.telegram_configured ? "dot-green" : "dot-amber"}"></span><span>${
       health.telegram_configured ? "Telegram Aktif" : "Telegram Off"
     }</span>`;
+    tgBadge.title = health.telegram_configured
+      ? "Telegram Aktif — klik untuk melihat status konfigurasi & otomasi"
+      : "Telegram Belum Aktif — klik untuk melihat daftar Environment Variables yang perlu diisi";
 
     $("badge-pin").hidden = !health.pin_required;
 

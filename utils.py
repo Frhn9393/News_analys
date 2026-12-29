@@ -410,6 +410,7 @@ def sanitize_secrets(text: str, secrets: Optional[Sequence[str]] = None) -> str:
         "FINNHUB_API_KEY",
         "TRADINGECONOMICS_API_KEY",
         "APP_ACCESS_PIN",
+        "CRON_SECRET",
     ):
         env_val = os.getenv(env_key, "").strip()
         if env_val and len(env_val) >= 4:
