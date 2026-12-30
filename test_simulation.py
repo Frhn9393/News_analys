@@ -2912,11 +2912,130 @@ def test_bundles_include_realistic_per_indicator_placeholders() -> None:
     assert claims_bundle["components"][0]["placeholder"] == "mis. 190K"
 
 
+def test_audit_holiday_utc_dedup_live_watch_mismatch_and_workflows() -> None:
+    """Audit v2.4.1: dedup Biquote UTC-midnight holiday, requested_bundle_matched, & workflow harden."""
+    from data_fetcher import (
+        BiquoteProvider,
+        enrich_schedule_with_forexfactory,
+        get_holiday_calendar_date,
+        group_events_by_timestamp,
+    )
+    from models import CalendarEvent, ScheduleFetchResult
+
+    # 1. Biquote 2027-01-01T00:00:00Z + FF 2027-01-01T08:00:00-05:00 harus dedup di 2027-01-01 (BUKAN 2026-12-31!)
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        bq = BiquoteProvider(Path(tmp_dir) / "bq.json")
+        ff = ForexFactoryProvider(Path(tmp_dir) / "ff.json")
+        ref_utc = datetime(2026, 12, 30, 7, 45, 0, tzinfo=TZ_UTC)
+
+        bq_evts, bq_hols = bq._parse_rows(
+            [
+                {
+                    "id": "bq-ny",
+                    "time": "2027-01-01T00:00:00Z",
+                    "countryCode": "US",
+                    "currency": "USD",
+                    "name": "New Year's Day",
+                    "type": "holiday",
+                    "importance": "none",
+                }
+            ]
+        )
+        ff_evts, ff_hols = ff._parse_ff_events(
+            [
+                {
+                    "title": "Bank Holiday",
+                    "country": "USD",
+                    "date": "2027-01-01T08:00:00-05:00",
+                    "impact": "Holiday",
+                }
+            ]
+        )
+        bq_sched = ScheduleFetchResult(
+            provider="biquote",
+            events=bq_evts,
+            groups=group_events_by_timestamp(bq_evts),
+            from_cache=False,
+            is_stale_cache=False,
+            fetched_at_utc=ref_utc,
+            bank_holidays=bq_hols,
+        )
+        ff_sched = ScheduleFetchResult(
+            provider="forexfactory",
+            events=ff_evts,
+            groups=group_events_by_timestamp(ff_evts),
+            from_cache=False,
+            is_stale_cache=False,
+            fetched_at_utc=ref_utc,
+            bank_holidays=ff_hols,
+        )
+        merged = enrich_schedule_with_forexfactory(bq_sched, ff_sched, reference_utc=ref_utc)
+        assert merged.thin_liquidity_detected is True
+        usd_hols = [h for h in merged.detected_holidays if h.country == "USD"]
+        assert len(usd_hols) == 1
+        assert get_holiday_calendar_date(usd_hols[0]).isoformat() == "2027-01-01"
+        assert "2026-12-31" not in (merged.thin_liquidity_alert or "")
+
+    # 2. GET /api/live-watch?bundle_key=CPI_BUNDLE saat hanya Claims terjadwal -> requested_bundle_matched=False
+    client = TestClient(fastapi_app)
+    now_dt = datetime(2026, 12, 30, 8, 0, 0, tzinfo=TZ_UTC)
+    claims_ts = datetime(2026, 12, 31, 13, 30, 0, tzinfo=TZ_UTC)
+    claims_evt = CalendarEvent(
+        event_id="audit-claims",
+        title="Initial Jobless Claims",
+        country="USD",
+        impact="High",
+        timestamp_utc=claims_ts,
+        timestamp_et=format_et(claims_ts),
+        timestamp_wib=format_wib(claims_ts),
+        forecast_raw="188K",
+        previous_raw="181K",
+        actual_raw="",
+        forecast=Decimal("188"),
+        previous=Decimal("181"),
+        actual=None,
+        indicator_key="INITIAL_JOBLESS_CLAIMS",
+        bundle_key="INITIAL_JOBLESS_CLAIMS_RELEASE",
+        provider="biquote",
+        category=EventCategory.NUMERIC_BUNDLE,
+        xau_impact_label="TINGGI",
+    )
+    sched_claims = ScheduleFetchResult(
+        provider="biquote",
+        events=(claims_evt,),
+        groups=group_events_by_timestamp((claims_evt,)),
+        from_cache=True,
+        is_stale_cache=False,
+        fetched_at_utc=now_dt,
+    )
+    with patch("api.index.now_utc", return_value=now_dt), patch(
+        "api.index.fetch_live_enriched_schedule", return_value=sched_claims
+    ):
+        r_mismatch = client.get("/api/live-watch", params={"bundle_key": "CPI_BUNDLE"})
+        assert r_mismatch.status_code == 200
+        dm = r_mismatch.json()
+        assert dm["requested_bundle_matched"] is False
+        assert dm["numeric_target"]["primary_bundle_key"] == "INITIAL_JOBLESS_CLAIMS_RELEASE"
+
+        r_match = client.get("/api/live-watch", params={"bundle_key": "INITIAL_JOBLESS_CLAIMS_RELEASE"})
+        assert r_match.status_code == 200
+        assert r_match.json()["requested_bundle_matched"] is True
+
+    # 3. Validasi workflow GitHub Actions tidak hard-fail karena VERCEL_APP_URL kosong & punya retry
+    wf_dir = Path(__file__).resolve().parent / ".github" / "workflows"
+    for wf_name in ("telegram-morning-briefing.yml", "telegram-news-watcher.yml"):
+        txt = (wf_dir / wf_name).read_text(encoding="utf-8")
+        assert "https://news-analys.vercel.app" in txt
+        assert "--retry 2" in txt
+        assert 'EVENT_NAME: ${{ github.event_name }}' in txt
+        assert "Secret VERCEL_APP_URL belum diatur" not in txt
+
+
 # ==============================================================================
 # Runner Simulasi Visual Interaktif (`python test_simulation.py`)
 # ==============================================================================
 def run_visual_simulation() -> int:
-    """Jalankan seluruh 41 suite verifikasi dan tampilkan contoh dashboard Bahasa Indonesia."""
+    """Jalankan seluruh 42 suite verifikasi dan tampilkan contoh dashboard Bahasa Indonesia."""
     console = Console()
     console.print(Rule("[bold cyan]Sistem Analisis Berita XAUUSD — Verifikasi & Simulasi[/bold cyan]"))
 
@@ -2961,12 +3080,13 @@ def run_visual_simulation() -> int:
     test_live_watch_decouples_qualitative_alert_and_numeric_target()
     test_thin_liquidity_48h_lookahead_new_year_holiday()
     test_bundles_include_realistic_per_indicator_placeholders()
+    test_audit_holiday_utc_dedup_live_watch_mismatch_and_workflows()
 
     ppi_bull, ppi_bear, ppi_conflict = _evaluate_ppi_scenarios()
     nfp_conflict, nfp_soft_div, _ = _evaluate_nfp_conflict_scenarios()
     geo_pos, geo_neg = _evaluate_regime_asymmetry_scenarios()
 
-    console.print("[bold green]SELURUH 41 SUITE VERIFIKASI LOLOS TANPA ERROR.[/bold green]\n")
+    console.print("[bold green]SELURUH 42 SUITE VERIFIKASI LOLOS TANPA ERROR.[/bold green]\n")
 
     showcase = [
         ("Skenario 1A: PPI AS — Bullish XAUUSD (BUY)", ppi_bull),

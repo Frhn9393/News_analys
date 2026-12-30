@@ -64,6 +64,7 @@ const state = {
   soundEnabled: true,
   manualDirty: false,
   userPickedBundle: false,
+  userPickedRegime: false,
   liveWatchData: null,
   livePollTimer: null,
   liveCountdownTimer: null,
@@ -612,7 +613,9 @@ function renderPillarBundlePills() {
       state.manualDirty = false;
       state.activeBundleKey = btn.dataset.bundleKey;
       renderPillarBundlePills();
-      renderCalculatorInputs();
+      const prefill = getLivePrefillForBundle(state.activeBundleKey);
+      renderCalculatorInputs(prefill);
+      if ($("tahap2-live-badge")) $("tahap2-live-badge").hidden = !prefill;
       scheduleThresholdUpdate(true);
       if (state.autoWatchEnabled) {
         syncLiveWatch({ autoSelect: false, forceRefresh: false });
@@ -629,10 +632,12 @@ function selectPillar(pillarKey, { bundleKey = null, prefillMap = null } = {}) {
     bundleKey && pillar.bundle_keys.includes(bundleKey) ? bundleKey : pillar.bundle_keys[0];
   $("workstation-root").dataset.pillar = pillar.key;
 
+  const effectivePrefill = prefillMap !== null ? prefillMap : getLivePrefillForBundle(state.activeBundleKey);
   renderPillarCards();
   renderPillarBundlePills();
   renderPrereleasePanel();
-  renderCalculatorInputs(prefillMap);
+  renderCalculatorInputs(effectivePrefill);
+  if ($("tahap2-live-badge")) $("tahap2-live-badge").hidden = !effectivePrefill;
   scheduleThresholdUpdate(true);
 }
 
@@ -809,6 +814,7 @@ function renderRegimeChips() {
 
   container.querySelectorAll(".regime-chip").forEach((chip) => {
     chip.addEventListener("click", () => {
+      state.userPickedRegime = true;
       setActiveRegime(chip.dataset.regime);
     });
   });
@@ -1139,16 +1145,24 @@ function clearLivePollTimer() {
 
 function scheduleNextLivePoll(data) {
   clearLivePollTimer();
-  if (!state.autoWatchEnabled || !data?.target_event) return;
+  if (!state.autoWatchEnabled) return;
+  const activeTarget = data?.numeric_target || data?.target_event;
+  if (!activeTarget) return;
 
-  const deltaSec = Number(data.target_event.seconds_until_release ?? 9999);
-  const ws = data.watch_state;
+  const deltaSec = Number(activeTarget.seconds_until_release ?? 9999);
+  const ws = activeTarget.watch_state || data.watch_state;
 
   // Jangan terus polling cepat bila data aktual sudah siap & ditangani
   if (ws === "ACTUAL_READY" || ws === "QUALITATIVE_ONLY") return;
 
-  // > 30 menit sebelum rilis: idle (hanya hitung mundur lokal)
-  if (deltaSec > 1800) return;
+  // > 30 menit sebelum rilis: pasang 1 timer bangun otomatis tepat di T-30m (maks 6 jam)
+  if (deltaSec > 1800) {
+    const wakeMs = Math.min(Math.max((deltaSec - 1795) * 1000, 60000), 6 * 60 * 60 * 1000);
+    state.livePollTimer = window.setTimeout(() => {
+      syncLiveWatch({ autoSelect: !state.userPickedBundle, forceRefresh: false });
+    }, wakeMs);
+    return;
+  }
 
   // -20m s/d +1m (POLLING_ACTUAL): tiap 12 detik force_refresh=true (dilindungi guard server 10s)
   if (ws === "POLLING_ACTUAL" || (deltaSec >= -1200 && deltaSec <= 60)) {
@@ -1178,7 +1192,11 @@ async function syncLiveWatch({ autoSelect = false, forceRefresh = false, manualT
     if (!autoSelect && state.evalMode === "pillar" && state.activeBundleKey) {
       params.set("bundle_key", state.activeBundleKey);
     }
-    if (state.activeRegimeKey) params.set("regime", state.activeRegimeKey);
+    if (state.userPickedRegime && state.activeRegimeKey) {
+      params.set("regime", state.activeRegimeKey);
+    } else if (!autoSelect && state.activeRegimeKey) {
+      params.set("regime", state.activeRegimeKey);
+    }
     params.set("multiplier", $("input-multiplier")?.value.trim() || "1.00");
     params.set("force_refresh", String(Boolean(forceRefresh)));
     if (state.evalMode === "pillar") {
@@ -1192,6 +1210,9 @@ async function syncLiveWatch({ autoSelect = false, forceRefresh = false, manualT
       data.thin_liquidity_alert,
       data.detected_holidays
     );
+    if (!state.userPickedRegime && data.recommended_regime && data.recommended_regime !== state.activeRegimeKey) {
+      setActiveRegime(data.recommended_regime);
+    }
     renderQualitativeAlertStrip(data.qualitative_alert);
     updateLiveCommandBar(data);
 
@@ -1204,6 +1225,11 @@ async function syncLiveWatch({ autoSelect = false, forceRefresh = false, manualT
     const prefillSource = tgt.prefilled_components || data.prefilled_components || {};
     const thresholdSource = tgt.thresholds || data.thresholds || {};
     const autoSignalSource = tgt.auto_signal || data.auto_signal || null;
+    const bundleKeysReturned = tgt.bundle_keys || [];
+    const matchesDisplayedBundle =
+      autoSelect ||
+      manualTrigger ||
+      (state.evalMode === "pillar" && bundleKeysReturned.includes(state.activeBundleKey));
 
     // Auto-select Pilar & Paket target numerik saat load awal (atau tombol Sinkronkan)
     if (
@@ -1211,9 +1237,8 @@ async function syncLiveWatch({ autoSelect = false, forceRefresh = false, manualT
       (autoSelect || manualTrigger) &&
       (!state.manualDirty || manualTrigger)
     ) {
-      const bKeys = tgt.bundle_keys || [];
       const mergedPrefill = {};
-      for (const bk of bKeys) {
+      for (const bk of bundleKeysReturned) {
         const compMap = prefillSource[bk] || {};
         for (const [indKey, entry] of Object.entries(compMap)) {
           mergedPrefill[indKey] = {
@@ -1225,12 +1250,13 @@ async function syncLiveWatch({ autoSelect = false, forceRefresh = false, manualT
         }
       }
 
-      if (bKeys.length >= 2) {
-        $("select-bundle-1").value = bKeys[0];
-        $("select-bundle-2").value = bKeys[1];
+      if (bundleKeysReturned.length >= 2) {
+        $("select-bundle-1").value = bundleKeysReturned[0];
+        $("select-bundle-2").value = bundleKeysReturned[1];
         setEvalMode("simultaneous", { prefillMap: mergedPrefill });
-      } else if (bKeys.length === 1) {
-        const targetPillar = tgt.pillar_key || getPillarForBundle(bKeys[0]) || state.activePillarKey;
+      } else if (bundleKeysReturned.length === 1) {
+        const targetPillar =
+          tgt.pillar_key || getPillarForBundle(bundleKeysReturned[0]) || state.activePillarKey;
         state.evalMode = "pillar";
         document.querySelectorAll(".seg-btn").forEach((sBtn) => {
           sBtn.setAttribute("aria-pressed", sBtn.dataset.mode === "pillar" ? "true" : "false");
@@ -1239,7 +1265,7 @@ async function syncLiveWatch({ autoSelect = false, forceRefresh = false, manualT
         $("pillar-bundles-bar").hidden = false;
         $("simultaneous-selector-wrap").hidden = true;
         $("single-selector-wrap").hidden = true;
-        selectPillar(targetPillar, { bundleKey: bKeys[0], prefillMap: mergedPrefill });
+        selectPillar(targetPillar, { bundleKey: bundleKeysReturned[0], prefillMap: mergedPrefill });
       }
 
       state.manualDirty = false;
@@ -1247,10 +1273,10 @@ async function syncLiveWatch({ autoSelect = false, forceRefresh = false, manualT
       if (liveBadge) liveBadge.hidden = false;
     } else if (
       tgt.category === "NUMERIC_BUNDLE" &&
-      data.watch_state === "ACTUAL_READY" &&
+      matchesDisplayedBundle &&
       !state.manualDirty
     ) {
-      for (const bk of tgt.bundle_keys || []) {
+      for (const bk of bundleKeysReturned) {
         const compMap = prefillSource[bk] || {};
         for (const [indKey, entry] of Object.entries(compMap)) {
           const row = document.querySelector(`.comp-input-row[data-indicator="${indKey}"]`);
@@ -1269,9 +1295,9 @@ async function syncLiveWatch({ autoSelect = false, forceRefresh = false, manualT
       if (liveBadge) liveBadge.hidden = false;
     }
 
-    // Tampilkan Peta Ambang Pra-Rilis langsung dari /api/live-watch (batalkan request lama)
+    // Tampilkan Peta Ambang HANYA jika target cocok dengan paket yang sedang dibuka di kalkulator
     const tMaps = Object.values(thresholdSource);
-    if (tMaps.length > 0 && !state.manualDirty) {
+    if (matchesDisplayedBundle && tMaps.length > 0 && !state.manualDirty) {
       state.thresholdReqSeq += 1;
       renderThresholdMapsArray(tMaps);
     }
@@ -1279,7 +1305,7 @@ async function syncLiveWatch({ autoSelect = false, forceRefresh = false, manualT
     // Penanganan state QUALITATIVE_ONLY & ACTUAL_READY
     if (data.watch_state === "QUALITATIVE_ONLY" && !data.numeric_target) {
       renderQualitativeGuidancePanel(data);
-    } else if (data.watch_state === "ACTUAL_READY" && autoSignalSource) {
+    } else if (data.watch_state === "ACTUAL_READY" && autoSignalSource && matchesDisplayedBundle) {
       state.lastScorePayload = {
         ...(tgt.bundle_keys?.length >= 2
           ? {
@@ -2506,7 +2532,10 @@ async function bootstrap() {
 
   // Segmented mode switch
   document.querySelectorAll(".seg-btn").forEach((btn) => {
-    btn.addEventListener("click", () => setEvalMode(btn.dataset.mode));
+    btn.addEventListener("click", () => {
+      state.manualDirty = false;
+      setEvalMode(btn.dataset.mode);
+    });
   });
 
   $("select-bundle-1").addEventListener("change", () => {
@@ -2536,6 +2565,8 @@ async function bootstrap() {
     submitScore({ allowImplausible: false });
   });
   $("btn-reset-form").addEventListener("click", () => {
+    state.manualDirty = false;
+    if ($("tahap2-live-badge")) $("tahap2-live-badge").hidden = true;
     renderCalculatorInputs();
     scheduleThresholdUpdate(true);
     showToast("Input kalkulator direset.", "info", 1800);
@@ -2545,6 +2576,7 @@ async function bootstrap() {
   $("btn-send-telegram").addEventListener("click", () => requestTelegramSend("score"));
 
   $("btn-apply-thin-regime").addEventListener("click", () => {
+    state.userPickedRegime = true;
     setActiveRegime("THIN_LIQUIDITY");
     activateTab("tab-workstation");
     showToast("Regime Likuiditas Tipis (±0.90) diaktifkan.", "warning");

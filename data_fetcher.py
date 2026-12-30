@@ -7,7 +7,7 @@ import time
 from abc import ABC, abstractmethod
 from collections import defaultdict
 from dataclasses import replace
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
 from typing import Any, Callable, Optional, Sequence
@@ -258,6 +258,17 @@ def _safe_parse_optional_field(raw_val: Any, indicator_key: Optional[str]) -> Op
         return None
 
 
+def get_holiday_calendar_date(evt: CalendarEvent) -> date:
+    """Ambil tanggal kalender kanonis Bank Holiday tanpa pergeseran tengah malam UTC Biquote."""
+    if (
+        evt.provider.strip().lower().startswith("biquote")
+        and evt.timestamp_utc.hour == 0
+        and evt.timestamp_utc.minute == 0
+    ):
+        return evt.timestamp_utc.date()
+    return to_et(evt.timestamp_utc).date()
+
+
 def find_thin_liquidity_holidays(
     bank_holidays: Sequence[CalendarEvent],
     *,
@@ -293,7 +304,7 @@ def find_thin_liquidity_holidays(
         if evt.category != EventCategory.BANK_HOLIDAY:
             continue
         curr = evt.country.strip().upper()
-        evt_date = to_et(evt.timestamp_utc).date()
+        evt_date = get_holiday_calendar_date(evt)
         low_title = _normalize_title(evt.title)
         is_global_kw = any(kw in low_title for kw in GLOBAL_HOLIDAY_KEYWORDS)
         is_usd_or_global = (curr == "USD") or is_global_kw
@@ -314,10 +325,12 @@ def find_thin_liquidity_holidays(
 
         if is_usd_or_global and in_48h:
             usd_or_global_hit = True
-            matched_by_key[dedup_key] = normalized_evt
+            if dedup_key not in matched_by_key:
+                matched_by_key[dedup_key] = normalized_evt
         elif in_24h and curr in MAJOR_HOLIDAY_CURRENCIES:
             window_24h_currencies.add(curr)
-            matched_by_key[dedup_key] = normalized_evt
+            if dedup_key not in matched_by_key:
+                matched_by_key[dedup_key] = normalized_evt
 
     major_24h_count = len(window_24h_currencies & MAJOR_HOLIDAY_CURRENCIES)
     should_suggest = usd_or_global_hit or (major_24h_count >= 2)
@@ -325,11 +338,14 @@ def find_thin_liquidity_holidays(
         return False, None, ()
 
     detected = tuple(
-        sorted(matched_by_key.values(), key=lambda e: (e.timestamp_utc, e.country, e.title))
+        sorted(
+            matched_by_key.values(),
+            key=lambda e: (get_holiday_calendar_date(e), e.country, e.title),
+        )
     )
     details = sorted(
         {
-            f"{evt.country} ({to_et(evt.timestamp_utc).date().isoformat()}: {evt.title} — {BANK_HOLIDAY_TIME_LABEL})"
+            f"{evt.country} ({get_holiday_calendar_date(evt).isoformat()}: {evt.title} — {BANK_HOLIDAY_TIME_LABEL})"
             for evt in detected
         }
     )
@@ -517,7 +533,7 @@ def enrich_schedule_with_forexfactory(
                     and ff_evt.category == EventCategory.BANK_HOLIDAY
                     and existing.country == ff_evt.country
                     and (
-                        to_et(existing.timestamp_utc).date() == to_et(ff_evt.timestamp_utc).date()
+                        get_holiday_calendar_date(existing) == get_holiday_calendar_date(ff_evt)
                         or abs((existing.timestamp_utc - ff_evt.timestamp_utc).total_seconds()) <= 18 * 3600
                     )
                 )
@@ -531,11 +547,14 @@ def enrich_schedule_with_forexfactory(
     # Gabungkan seluruh Bank Holiday mata uang utama (USD/EUR/GBP/JPY) tanpa duplikat (curr, date)
     holiday_map: dict[tuple[str, str], CalendarEvent] = {}
     for h_evt in (*primary.bank_holidays, *ff_schedule.bank_holidays):
-        key = (h_evt.country.upper(), to_et(h_evt.timestamp_utc).date().isoformat())
+        key = (h_evt.country.upper(), get_holiday_calendar_date(h_evt).isoformat())
         if key not in holiday_map:
             holiday_map[key] = h_evt
     merged_holidays = tuple(
-        sorted(holiday_map.values(), key=lambda evt: (evt.timestamp_utc, evt.country))
+        sorted(
+            holiday_map.values(),
+            key=lambda evt: (get_holiday_calendar_date(evt), evt.country, evt.title),
+        )
     )
 
     suggest_thin, thin_alert, detected_hols = find_thin_liquidity_holidays(

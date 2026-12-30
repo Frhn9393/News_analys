@@ -42,21 +42,32 @@ jobs:
       - name: Jalankan News Watcher via Vercel API
         id: watcher
         env:
-          VERCEL_APP_URL: ${{ secrets.VERCEL_APP_URL }}
+          VERCEL_APP_URL: ${{ secrets.VERCEL_APP_URL || vars.VERCEL_APP_URL || 'https://news-analys.vercel.app' }}
           CRON_SECRET: ${{ secrets.CRON_SECRET }}
+          EVENT_NAME: ${{ github.event_name }}
           DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run || false }}
         run: |
           set -euo pipefail
-          if [ -z "${VERCEL_APP_URL:-}" ]; then
-            echo "::error::Secret VERCEL_APP_URL belum diatur di GitHub Repository Secrets."
-            exit 1
-          fi
-          if [ -z "${CRON_SECRET:-}" ]; then
-            echo "::error::Secret CRON_SECRET belum diatur di GitHub Repository Secrets."
+
+          BASE_URL="$(printf '%s' "${VERCEL_APP_URL:-https://news-analys.vercel.app}" | tr -d '[:space:]')"
+          BASE_URL="${BASE_URL%/}"
+          if [[ ! "$BASE_URL" =~ ^https?:// ]]; then
+            echo "::error::Format VERCEL_APP_URL tidak valid (harus diawali https://)."
             exit 1
           fi
 
-          BASE_URL="${VERCEL_APP_URL%/}"
+          if [ -z "${CRON_SECRET:-}" ]; then
+            MSG="Secret CRON_SECRET belum diatur di GitHub Repository Secrets (Settings -> Secrets and variables -> Actions) dan Vercel Environment Variables."
+            echo "should_save=false" >> "$GITHUB_OUTPUT"
+            if [ "${EVENT_NAME}" = "schedule" ]; then
+              echo "::warning::${MSG} Jadwal otomatis dilewati dengan aman hingga CRON_SECRET terpasang di GitHub & Vercel."
+              exit 0
+            else
+              echo "::error::${MSG}"
+              exit 1
+            fi
+          fi
+
           CACHE_FILE=".watcher_cache/sent_keys.json"
           if [ ! -f "$CACHE_FILE" ]; then
             echo '[]' > "$CACHE_FILE"
@@ -76,17 +87,35 @@ jobs:
           )"
 
           RESP_FILE="$(mktemp)"
+          trap 'rm -f "$RESP_FILE"' EXIT
+
+          CURL_EXIT=0
           HTTP_CODE="$(curl -sS -o "$RESP_FILE" -w "%{http_code}" \
+            --retry 2 --retry-delay 3 --retry-connrefused \
             -X POST "${BASE_URL}/api/cron/news-watcher" \
             -H "Content-Type: application/json" \
             -H "X-Cron-Secret: ${CRON_SECRET}" \
             --max-time 30 \
-            -d "$PAYLOAD")"
+            -d "$PAYLOAD")" || CURL_EXIT=$?
 
+          if [ "$CURL_EXIT" -ne 0 ]; then
+            echo "::error::Gagal menghubungi ${BASE_URL}/api/cron/news-watcher (curl exit ${CURL_EXIT})."
+            exit 1
+          fi
+
+          echo "Target: ${BASE_URL}/api/cron/news-watcher"
           echo "HTTP Status: ${HTTP_CODE}"
-          if [ "$HTTP_CODE" -ge 400 ]; then
-            cat "$RESP_FILE" | head -c 500
-            echo ""
+
+          if [ "$HTTP_CODE" -eq 503 ]; then
+            head -c 500 "$RESP_FILE"; echo ""
+            echo "::error::Vercel mengembalikan HTTP 503: CRON_SECRET belum ditambahkan di Vercel Project Settings -> Environment Variables (lalu Redeploy)."
+            exit 1
+          elif [ "$HTTP_CODE" -eq 401 ]; then
+            head -c 500 "$RESP_FILE"; echo ""
+            echo "::error::Vercel mengembalikan HTTP 401: nilai CRON_SECRET di GitHub Secrets tidak sama dengan CRON_SECRET di Vercel."
+            exit 1
+          elif [ "$HTTP_CODE" -ge 400 ]; then
+            head -c 500 "$RESP_FILE"; echo ""
             echo "::error::Endpoint /api/cron/news-watcher gagal (HTTP ${HTTP_CODE})."
             exit 1
           fi
@@ -103,6 +132,7 @@ jobs:
               existing = []
 
           newly_sent = resp.get("newly_sent_keys") or []
+          errors = resp.get("errors") or []
           dry_run = os.environ["DRY_RUN"].lower() == "true"
 
           summary = {
@@ -111,7 +141,7 @@ jobs:
               "checked_at_wib": resp.get("checked_at_wib"),
               "recommended_regime": resp.get("recommended_regime"),
               "newly_sent_count": len(newly_sent),
-              "errors": resp.get("errors") or [],
+              "errors": errors,
           }
           print(json.dumps(summary, ensure_ascii=False, indent=2))
 
@@ -123,6 +153,10 @@ jobs:
 
           with open(out_path, "a", encoding="utf-8") as out:
               out.write(f"should_save={'true' if should_save else 'false'}\n")
+
+          if resp.get("ok") is False or errors:
+              print("::error::News Watcher melaporkan error saat pengiriman Telegram (lihat field errors di atas).")
+              sys.exit(1)
           PY
 
       - name: Simpan pembaruan cache deduplikasi

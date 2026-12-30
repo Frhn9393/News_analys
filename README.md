@@ -94,12 +94,12 @@ Buka **Vercel Dashboard → Project `news-analys` → Settings → Environment V
 *(Opsional default yang sudah terpasang: `CALENDAR_PROVIDER=biquote`, `MACRO_MULTIPLIER=1.0`, `MARKET_REGIME=NORMAL`, `TELEGRAM_ENABLED=true`, `WEB_APP_URL=https://news-analys.vercel.app`.)*
 
 ### 2. Repository Secrets di GitHub Actions
-Buka **GitHub Repo `Frhn9393/News_analys` → Settings → Secrets and variables → Actions → New repository secret**, lalu tambahkan 2 secret:
+Buka **GitHub Repo `Frhn9393/News_analys` → Settings → Secrets and variables → Actions → New repository secret**, lalu tambahkan secret berikut:
 
-| Secret GitHub | Nilai |
-| :--- | :--- |
-| `VERCEL_APP_URL` | `https://news-analys.vercel.app` |
-| `CRON_SECRET` | **Harus persis sama** dengan `CRON_SECRET` di Vercel |
+| Secret GitHub | Wajib? | Nilai |
+| :--- | :---: | :--- |
+| `CRON_SECRET` | **Wajib** | **Harus persis sama** dengan `CRON_SECRET` di Vercel |
+| `VERCEL_APP_URL` | Opsional | Default otomatis `https://news-analys.vercel.app` (isi hanya jika domain berubah) |
 
 ### 3. Uji Coba Manual 1-Klik
 Setelah kedua sisi di atas diisi:

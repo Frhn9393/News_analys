@@ -39,6 +39,7 @@ from data_fetcher import (
     fetch_enriched_schedule,
     fetch_live_enriched_schedule,
     fetch_non_usd_radar,
+    get_holiday_calendar_date,
 )
 from logger import (
     JOURNAL_COLUMNS,
@@ -640,7 +641,7 @@ def _serialize_detected_holidays(
     today_wib = to_wib(reference_utc).date()
     out: list[dict[str, Any]] = []
     for h in holidays:
-        evt_date = to_et(h.timestamp_utc).date()
+        evt_date = get_holiday_calendar_date(h)
         d_et = (evt_date - today_et).days
         d_wib = (evt_date - today_wib).days
         diff = d_wib if abs(d_wib) <= abs(d_et) else d_et
@@ -943,7 +944,7 @@ def api_schedule_usd(
         {
             "country": h.country,
             "title": h.title,
-            "date_et": to_et(h.timestamp_utc).date().isoformat(),
+            "date_et": get_holiday_calendar_date(h).isoformat(),
             "timestamp_wib": h.timestamp_wib,
             "timestamp_et": h.timestamp_et,
         }
@@ -1375,7 +1376,7 @@ def api_cron_morning_briefing(
     today_holidays = [
         h
         for h in schedule.bank_holidays
-        if to_wib(h.timestamp_utc).date() == today_wib
+        if get_holiday_calendar_date(h) == today_wib
     ]
     holiday_labels = [f"{h.country} ({h.title})" for h in today_holidays]
 
@@ -1717,7 +1718,7 @@ def api_cron_news_watcher(
         _save_cron_sent_keys(settings, [*local_saved_keys, *newly_sent_keys])
 
     return {
-        "ok": True,
+        "ok": len(errors_list) == 0,
         "dry_run": req.dry_run,
         "checked_at_wib": format_wib(current_utc),
         "recommended_regime": recommended_regime.value,
@@ -1956,6 +1957,7 @@ def api_live_watch(
         return {
             **base_meta,
             "watch_state": "QUALITATIVE_ONLY",
+            "requested_bundle_matched": normalized_bundle_arg in (None, "FOMC_FED"),
             "target_event": {
                 "event_id": q_evt.event_id,
                 "title": q_evt.title,
@@ -1980,6 +1982,7 @@ def api_live_watch(
         return {
             **base_meta,
             "watch_state": "WAITING",
+            "requested_bundle_matched": normalized_bundle_arg is None,
             "target_event": None,
             "numeric_target": None,
             "prefilled_components": {},
@@ -2134,9 +2137,15 @@ def api_live_watch(
         "auto_signal": auto_signal,
     }
 
+    requested_bundle_matched = (
+        normalized_bundle_arg is None
+        or normalized_bundle_arg in ordered_bundle_keys
+    )
+
     return {
         **base_meta,
         "watch_state": watch_state,
+        "requested_bundle_matched": requested_bundle_matched,
         "target_event": target_event_payload,
         "numeric_target": numeric_target_payload,
         "prefilled_components": prefilled_components,
